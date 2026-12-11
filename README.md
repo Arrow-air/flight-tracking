@@ -150,7 +150,7 @@ make keys on their profile page (a name, and 90 days, 1 year or never; the key i
 once) and revoke them there; admins see and revoke everyone's on the admin page. Up to
 20 active keys per person.
 
-**What a key can do:** add logs, as its owner, to active aircraft its owner can write,
+**What a key can do:** add logs, as its owner, to aircraft its owner can write (any but retired),
 one file at a time. Each log gets a flight the way the upload page makes one (title = the
 file name, no pilot, the owner's GPS-private default) and is recorded as the owner's,
 with the key in `flight_logs.upload_key_id`.
@@ -181,7 +181,7 @@ For an uploader: every call is `POST /rest/v1/rpc/<function>` with the anon key 
 
 | Step | Call | Gives |
 | --- | --- | --- |
-| Who am I | `key_whoami(p_key)` | owner, key, active aircraft the owner can write (with `fc_uid`) |
+| Who am I | `key_whoami(p_key)` | owner, key, aircraft the owner can write, retired ones left out (with `fc_uid`) |
 | What's already here | `key_known_checksums(p_key, p_checksums)`, up to 1000 sha256 | those on the app, except this key's unfinished uploads |
 | Start | `key_begin_upload(p_key, p_aircraft_id, p_file_name, p_checksum, p_size_bytes, p_started_at, p_fc_uid, p_fc_board, p_session_id, p_title, p_allow_mismatch)` | `flight_id`, `log_id`, `object_path`, `token`, `token_expires_at`, `put_path`, `tus_path`, `resumed`, `object_exists` |
 | Upload | `PUT <put_path>`, or tus to `<tus_path>` with header `x-signature: <token>` and 6 MB chunks | |

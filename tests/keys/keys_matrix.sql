@@ -14,7 +14,7 @@
 --   life    making, limiting and revoking keys
 --   check   which keys are accepted; the request acts as the owner afterwards
 --   secret  the hash is unreadable and stays out of audit_log
---   whoami  key_whoami lists only active aircraft the owner can write
+--   whoami  key_whoami lists the aircraft the owner can write, retired ones left out
 --   known   key_known_checksums
 --   begin   key_begin_upload: rows, token, every refusal, dedupe
 --   resume  this key's unfinished upload goes on in the same rows
@@ -760,7 +760,7 @@ end $$;
 -- whoami
 -- =============================================================================
 
--- K20 [whoami+] only active aircraft the owner can write, with FC and type
+-- K20 [whoami+] the aircraft the owner can write (not retired), with FC and type
 do $$
 declare r jsonb; ok bool; ids uuid[]; ac1 jsonb;
 begin
@@ -770,18 +770,18 @@ begin
    where (a ->> 'id')::uuid in (select id from tests_keys.f where k like 'ac%');
   select a into ac1 from jsonb_array_elements(r -> 'aircraft') a
    where (a ->> 'id')::uuid = tests_keys.fid('ac1');
-  ok := ids = array[tests_keys.fid('ac1'), tests_keys.fid('ac5')]
+  ok := ids = array[tests_keys.fid('ac1'), tests_keys.fid('ac4'), tests_keys.fid('ac5')]
         and ac1 ->> 'fc_uid' = 'AAAA0001 BBBB0001 CCCC0001' and ac1 ->> 'type' = 'Quiver'
         and ac1 ->> 'serial' = 'KEY-AC1' and ac1 ->> 'name' = 'Key test 1'
         and r -> 'owner' ->> 'name' = 'Operator Test'
         and r -> 'key' ->> 'id' = tests_keys.kid('oper1')::text
         and r -> 'key' ->> 'prefix' = left(tests_keys.key('oper1'), 12)
         and strpos(r::text, tests_keys.key('oper1')) = 0;
-  perform tests_keys.record('whoami', 'K20+ whoami: owner, key, active writable aircraft only (not unassigned/retired/maintenance)', ok,
+  perform tests_keys.record('whoami', 'K20+ whoami: owner, key, writable aircraft that aren''t retired (maintenance included)', ok,
     'fixture aircraft=' || coalesce(ids::text, 'none') || coalesce(' ' || (r ->> 'message'), ''));
 end $$;
 
--- K21 [whoami+] an admin's key sees every active aircraft
+-- K21 [whoami+] an admin's key sees every aircraft that isn't retired
 do $$
 declare r jsonb; ok bool; ids uuid[];
 begin
@@ -790,8 +790,8 @@ begin
   select array_agg((a ->> 'id')::uuid order by a ->> 'serial') into ids
     from jsonb_array_elements(r -> 'aircraft') a
    where (a ->> 'id')::uuid in (select id from tests_keys.f where k like 'ac%');
-  ok := ids = array[tests_keys.fid('ac1'), tests_keys.fid('ac2'), tests_keys.fid('ac5'), tests_keys.fid('ac6')];
-  perform tests_keys.record('whoami', 'K21+ admin key: all active aircraft', ok, coalesce(ids::text, 'none'));
+  ok := ids = array[tests_keys.fid('ac1'), tests_keys.fid('ac2'), tests_keys.fid('ac4'), tests_keys.fid('ac5'), tests_keys.fid('ac6')];
+  perform tests_keys.record('whoami', 'K21+ admin key: every aircraft but retired', ok, coalesce(ids::text, 'none'));
 end $$;
 
 -- =============================================================================
@@ -886,11 +886,8 @@ begin
   ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' like '%isn''t one you can upload to%';
   d := d || 'no such aircraft:' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
   r := tests_keys.begin_upload(v_key, tests_keys.fid('ac3'), 'a.bin', s, 1);
-  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' like '%active aircraft only%';
+  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' like '%is retired%';
   d := d || 'retired:' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
-  r := tests_keys.begin_upload(v_key, tests_keys.fid('ac4'), 'a.bin', s, 1);
-  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' like '%active aircraft only%';
-  d := d || 'maintenance:' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
   r := tests_keys.begin_upload(v_key, tests_keys.fid('ac1'), 'a.bin', upper(s), 1);
   ok := ok and r ->> 'sqlstate' = '22023';
   d := d || 'checksum upper:' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
@@ -953,6 +950,20 @@ begin
            and not exists (select 1 from public.flight_logs where checksum = s);
   perform tests_keys.record('begin', 'K24- refusals: aircraft, status, checksum, size, name, FC format/link/mismatch, key; nothing created', ok,
     d || format(' flights %s->%s', n_before, n_after));
+end $$;
+
+-- K24b [begin+] an aircraft in maintenance still takes logs (a check flight
+-- after a repair); only retired ones are closed (K24)
+do $$
+declare r jsonb; ok bool;
+begin
+  r := tests_keys.begin_upload(tests_keys.key('oper1'), tests_keys.fid('ac4'), 'maint.bin',
+         tests_keys.sum('maintenance'), 10);
+  ok := r ->> 'sqlstate' is null and r ->> 'flight_id' is not null
+    and exists (select 1 from public.flights f where f.id = (r ->> 'flight_id')::uuid
+                   and f.aircraft_id = tests_keys.fid('ac4'));
+  perform tests_keys.record('begin', 'K24b+ maintenance aircraft takes logs', ok,
+    coalesce(r ->> 'message', 'flight ' || (r ->> 'flight_id')));
 end $$;
 
 -- K25 [begin+] the uploader may file a log on a mismatched aircraft when it

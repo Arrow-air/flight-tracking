@@ -439,7 +439,7 @@ begin
                'fc_uid', a.fc_uid, 'type', t.name) order by a.serial)
         from public.aircraft a
         join public.aircraft_types t on t.id = a.type_id
-       where a.status = 'active'
+       where a.status <> 'retired'
          and app.can_write_aircraft_data(a.id)), '[]'::jsonb)
   );
   perform app.restore_claims(v_caller, v_sub);
@@ -560,8 +560,10 @@ begin
     raise exception 'that aircraft isn''t one you can upload to';
   end if;
   v_label := coalesce(v_ac.name || ' (' || v_ac.serial || ')', v_ac.serial);
-  if v_ac.status <> 'active' then
-    raise exception '% is %, and logs go to active aircraft only', v_label, v_ac.status;
+  -- Maintenance still takes logs (a check flight after a repair); only a
+  -- retired airframe is closed.
+  if v_ac.status = 'retired' then
+    raise exception '% is retired, and retired aircraft take no new logs', v_label;
   end if;
 
   -- The flight controller: never filed under another aircraft than the one
