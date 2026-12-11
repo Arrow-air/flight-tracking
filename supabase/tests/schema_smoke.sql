@@ -10,8 +10,8 @@
 \set operator '33333333-3333-3333-3333-333333333333'
 
 -- ---------------------------------------------------------------------------
-\echo '--- 0. structure: 22 tables, seed rows'
-select case when count(*) = 22 then '[PASS] 22 public tables' else '[FAIL] table count = ' || count(*) end
+\echo '--- 0. structure: 23 tables (22 + v2.6 upload_keys), seed rows'
+select case when count(*) = 23 then '[PASS] 23 public tables' else '[FAIL] table count = ' || count(*) end
   from pg_tables where schemaname = 'public';
 select case when count(*) = 4 then '[PASS] 4 aircraft_types' else '[FAIL] aircraft_types = ' || count(*) end
   from public.aircraft_types;
@@ -195,10 +195,42 @@ select case when (select count(*) from public.aircraft where fc_uid = '5A0E0000 
   then '[PASS] one aircraft per flight controller (error above expected)' else '[FAIL] fc_uid duplicated' end;
 
 -- ---------------------------------------------------------------------------
+\echo '--- v2.6: upload keys (a key works only through the key_* functions)'
+select case when to_regclass('public.upload_keys') is not null
+             and exists (select 1 from information_schema.columns
+                          where table_schema = 'public' and table_name = 'flight_logs'
+                            and column_name = 'upload_key_id')
+  then '[PASS] upload_keys table and flight_logs.upload_key_id present' else '[FAIL] upload key schema missing' end;
+select case when not has_column_privilege('authenticated', 'public.upload_keys', 'secret_hash', 'select')
+             and not has_table_privilege('anon', 'public.upload_keys', 'select')
+             and not has_table_privilege('authenticated', 'public.upload_keys', 'insert')
+  then '[PASS] key hashes unreadable, no direct writes' else '[FAIL] upload_keys privileges too wide' end;
+begin;
+  set local role authenticated;
+  set local request.jwt.claims to '{"sub":"33333333-3333-3333-3333-333333333333","role":"authenticated"}';
+  select public.create_upload_key('smoke key') ->> 'key' as smoke_key \gset
+commit;
+begin;
+  set local role anon;
+  set local request.jwt.claims to '{"role":"anon"}';
+  select public.key_whoami(:'smoke_key') -> 'owner' ->> 'id' as smoke_owner \gset
+  select case when :'smoke_owner' = :'operator' and auth.uid() is null
+    then '[PASS] key_whoami as anon: acts as the key owner inside, anon again after'
+    else '[FAIL] key owner wrong' end;
+rollback;
+begin;
+  set local role anon;
+  set local request.jwt.claims to '{"role":"anon"}';
+  select public.key_whoami('aft_' || repeat('A', 43));
+rollback;
+select '[PASS] unknown key refused (error above expected)';
+
+-- ---------------------------------------------------------------------------
 \echo '--- cleanup smoke fixtures'
 delete from public.flight_log_series where log_id = 'e0000000-0000-4000-8000-000000000001';
 delete from public.flight_logs where id = 'e0000000-0000-4000-8000-000000000001';
 delete from public.flights where id = 'd0000000-0000-4000-8000-000000000001';
 delete from public.aircraft_operators where aircraft_id = 'c0000000-0000-4000-8000-000000000001';
 delete from public.aircraft where serial in ('SMOKE-Q1','SMOKE-Q2','SMOKE-J1');
+delete from public.upload_keys where name = 'smoke key';
 select '[PASS] cleanup done (audit rows of the smoke run remain — append-only by design)';

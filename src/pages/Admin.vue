@@ -12,6 +12,9 @@
  *
  * Emails are NOT shown: auth.users is not client-readable by design; the UI
  * shows profile name + user id.
+ *
+ * v2.6: everyone's upload keys, with Revoke (revoke_upload_key lets admins
+ * revoke any key; the list never includes the key hash).
  */
 import { computed, onMounted, ref } from 'vue';
 import AlertBanner from '../components/AlertBanner.vue';
@@ -20,6 +23,7 @@ import AppBadge from '../components/ui/AppBadge.vue';
 import AppButton from '../components/ui/AppButton.vue';
 import AppInput from '../components/ui/AppInput.vue';
 import AppTable from '../components/ui/AppTable.vue';
+import ConfirmDialog from '../components/ui/ConfirmDialog.vue';
 import type { TableColumn } from '../components/ui/AppTable.vue';
 import {
   ALL_ROLES,
@@ -39,10 +43,13 @@ import {
 } from '../lib/admin';
 import { isAdmin, refreshProfile, userId } from '../lib/auth';
 import type { Profile, Role } from '../lib/db';
+import { fmtDateTime } from '../lib/format';
+import { keyStatus, listAllKeys, revokeUploadKey, type UploadKey } from '../lib/uploadKeys';
 
 const users = ref<Profile[]>([]);
 const aircraft = ref<AircraftOption[]>([]);
 const grants = ref<OperatorGrant[]>([]);
+const keys = ref<UploadKey[]>([]);
 const loading = ref(true);
 const error = ref('');
 const notice = ref('');
@@ -104,15 +111,62 @@ function setDraft(role: Role, on: boolean) {
 }
 
 async function load() {
-  const [u, a, g] = await Promise.all([
+  const [u, a, g, k] = await Promise.all([
     listUsers(),
     listAircraftOptions(),
     listGrants(),
+    listAllKeys(),
   ]);
   users.value = u;
   aircraft.value = a;
   grants.value = g;
+  keys.value = k;
 }
+
+// --- upload keys ---
+const revokingKey = ref<UploadKey | null>(null);
+const revokeBusy = ref(false);
+
+async function revokeKey() {
+  const k = revokingKey.value;
+  if (!k) return;
+  error.value = '';
+  notice.value = '';
+  revokeBusy.value = true;
+  try {
+    await revokeUploadKey(k.id);
+    notice.value = `Upload key ${k.name} revoked.`;
+    keys.value = await listAllKeys();
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    revokeBusy.value = false;
+    revokingKey.value = null;
+  }
+}
+
+const keyColumns: TableColumn[] = [
+  { key: 'owner', label: 'Owner' },
+  { key: 'name', label: 'Key name' },
+  { key: 'prefix', label: 'Key', width: '130px', mono: true },
+  { key: 'lastUsed', label: 'Last used', width: '170px' },
+  { key: 'status', label: 'Status', width: '110px' },
+  { key: 'actions', label: '', width: '90px', align: 'right' },
+];
+
+const keyRows = computed(() =>
+  keys.value.map((k) => ({
+    id: k.id,
+    owner: k.user_profiles?.name ?? `${k.user_id.slice(0, 8)}…`,
+    name: k.name,
+    prefix: `${k.prefix}…`,
+    lastUsed: k.last_used_at ? fmtDateTime(k.last_used_at) : 'never',
+    status: keyStatus(k),
+    _key: k,
+  })),
+);
+
+const keyVariant = { active: 'success', expired: 'neutral', revoked: 'danger' } as const;
 
 async function saveRoles() {
   if (!selectedUser.value) return;
@@ -348,6 +402,52 @@ const roleHint: Record<Role, string> = {
           </AppButton>
         </template>
       </AppTable>
+
+      <h2 class="admin-section">Upload keys</h2>
+      <p class="admin-section__hint">
+        Keys people made for their card readers and companion computers. A key
+        only uploads logs as its owner; revoking it stops it at once.
+      </p>
+      <AppTable
+        v-if="!loading"
+        :columns="keyColumns"
+        :rows="keyRows"
+        row-key="id"
+        empty-text="No upload keys."
+        data-test="admin-keys"
+      >
+        <template #cell-status="{ row }">
+          <AppBadge :variant="keyVariant[(row as any).status as 'active' | 'expired' | 'revoked']" square>
+            {{ (row as any).status }}
+          </AppBadge>
+        </template>
+        <template #cell-actions="{ row }">
+          <AppButton
+            v-if="(row as any).status !== 'revoked'"
+            size="sm"
+            variant="ghost"
+            :data-test="`admin-revoke-${(row as any).id}`"
+            @click="revokingKey = (row as any)._key"
+          >
+            Revoke
+          </AppButton>
+        </template>
+      </AppTable>
+
+      <ConfirmDialog
+        v-if="revokingKey"
+        title="Revoke this key?"
+        confirm-label="Revoke key"
+        busy-label="Revoking…"
+        :busy="revokeBusy"
+        @confirm="revokeKey"
+        @cancel="revokingKey = null"
+      >
+        <p>
+          <strong>{{ revokingKey.name }}</strong> (<code>{{ revokingKey.prefix }}…</code>),
+          {{ revokingKey.user_profiles?.name ?? 'its owner' }}'s, stops working at once.
+        </p>
+      </ConfirmDialog>
     </template>
   </AppShell>
 </template>
@@ -463,5 +563,16 @@ const roleHint: Record<Role, string> = {
 .admin-none {
   font-size: 12px;
   opacity: 0.6;
+}
+
+.admin-section {
+  font-size: 16px;
+  margin: 2rem 0 0.25rem;
+}
+
+.admin-section__hint {
+  font-size: 13px;
+  opacity: 0.7;
+  margin: 0 0 0.75rem;
 }
 </style>

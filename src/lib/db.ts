@@ -96,6 +96,9 @@ export interface FlightLog {
   /** v2.5: the parser's read of the log's board line. */
   fc_uid?: string | null;
   fc_board?: string | null;
+  /** v2.6: the upload key it came in with (null: upload page or import).
+   *  Set by key_begin_upload only; a client can't write it. */
+  upload_key_id?: string | null;
 }
 
 export interface HealthCheck {

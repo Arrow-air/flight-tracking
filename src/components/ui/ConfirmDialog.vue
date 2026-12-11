@@ -23,8 +23,10 @@ const props = withDefaults(
     /** Type-to-confirm challenge (e.g. the aircraft serial). */
     requireText?: string;
     busy?: boolean;
+    /** Confirm button text while busy. */
+    busyLabel?: string;
   }>(),
-  { confirmLabel: 'Delete' },
+  { confirmLabel: 'Delete', busyLabel: 'Deleting…' },
 );
 
 const emit = defineEmits<{ confirm: []; cancel: [] }>();
@@ -89,7 +91,7 @@ onUnmounted(() => document.removeEventListener('keydown', onKeydown));
           data-test="confirm-delete"
           @click="onConfirm"
         >
-          {{ busy ? 'Deleting…' : confirmLabel }}
+          {{ busy ? busyLabel : confirmLabel }}
         </AppButton>
       </div>
     </div>

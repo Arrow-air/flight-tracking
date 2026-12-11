@@ -7,12 +7,16 @@
  * Email comes from the GoTrue session (auth.users is not client-readable;
  * user_profiles carries no email by design). Everything else is the
  * already-loaded auth store — no extra queries.
+ *
+ * v2.6: upload keys for the devices that upload your logs
+ * (components/UploadKeysCard.vue).
  */
 import { computed, onUnmounted, ref } from 'vue';
 import AppShell from '../components/AppShell.vue';
 import AppBadge from '../components/ui/AppBadge.vue';
 import AppButton from '../components/ui/AppButton.vue';
 import AppCard from '../components/ui/AppCard.vue';
+import UploadKeysCard from '../components/UploadKeysCard.vue';
 import { auth, roles, userEmail, userId } from '../lib/auth';
 
 const displayName = computed(
@@ -96,6 +100,8 @@ onUnmounted(() => {
         <span class="mono-label">Operator of {{ auth.operatorOf.length }} aircraft</span>
       </template>
     </AppCard>
+
+    <UploadKeysCard />
   </AppShell>
 </template>
 
