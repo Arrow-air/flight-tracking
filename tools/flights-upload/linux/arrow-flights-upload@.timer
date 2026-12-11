@@ -1,0 +1,12 @@
+# Starts arrow-flights-upload@<user>.service every 5 minutes (and 2 minutes
+# after boot). A run that finds nothing new ends without going online.
+[Unit]
+Description=Upload new flight logs every 5 minutes (as %i)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

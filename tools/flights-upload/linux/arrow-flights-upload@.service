@@ -1,0 +1,45 @@
+# Uploads new flight logs from a companion computer to flights.arrowair.com
+# with an upload key, each to the aircraft linked to its flight controller.
+# One instance per user who owns the logs and the key: %i is that user
+# (arrow-flights-upload@pi.service). arrow-flights-upload@.timer starts it
+# every 5 minutes; README.md next to this file has the install lines.
+[Unit]
+Description=Upload new flight logs to flights.arrowair.com (as %i)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=%i
+# FLIGHTS_LOG_DIR: the folder the logs land in (searched recursively for
+# *.bin); FLIGHTS_MIN_AGE: seconds a log must sit unchanged first, since it
+# may still be growing; FLIGHTS_ARGS: more arguments, e.g. --aircraft Q-0003
+Environment=FLIGHTS_MIN_AGE=120 FLIGHTS_ARGS=
+EnvironmentFile=/etc/arrow-flights/upload.env
+# The key is the user's ~/.config/arrow-flights/key (mode 600).
+ExecStart=/usr/bin/python3 -I /usr/local/lib/arrow-flights/flights_upload.py --min-age ${FLIGHTS_MIN_AGE} --state /var/cache/arrow-flights/%i/upload-state.json $FLIGHTS_ARGS ${FLIGHTS_LOG_DIR}
+CacheDirectory=arrow-flights/%i
+# It reads the logs and the key, writes only its state and talks HTTPS: let
+# the system hold it to that, and keep it out of the flight stack's way.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+Nice=10
+IOSchedulingClass=idle

@@ -198,6 +198,68 @@ in every request (`PGRST_APP_SETTINGS_JWT_SECRET`); a local stack from the Supab
 has it at database level already. Tests: `tests/keys/run.sh` (SQL matrix, then the HTTP
 end to end on the dev stack).
 
+## Uploading with a key
+
+`tools/flights_upload.py` is the uploader for keys: one file, Python 3.9 or newer, standard
+library only (macOS's `/usr/bin/python3`, Debian's `python3`). It runs by hand, on a Mac
+with a card reader (every card, as it's mounted) and on a companion computer (a timer).
+
+1. **Make a key** on your profile page (Upload keys): a name like "Barn MacBook card
+   reader" and an expiry. It's shown once.
+2. **Save it** where only you can read it (a key file others can read is refused), and check
+   it:
+
+   ```sh
+   (umask 077; mkdir -p ~/.config/arrow-flights; pbpaste > ~/.config/arrow-flights/key)
+   python3 -I tools/flights_upload.py whoami   # owner, key, aircraft you can upload to
+   ```
+
+   (`pbpaste` is the Mac clipboard; elsewhere `cat > ~/.config/arrow-flights/key`, paste,
+   Ctrl-D.) `--key-file FILE` or `FLIGHTS_UPLOAD_KEY` work too.
+3. **Upload** files and folders (`*.bin`, any case, folders searched all the way down), or
+   every mounted card's `APM/LOGS` with `--cards`:
+
+   ```sh
+   python3 -I tools/flights_upload.py --dry-run ~/Downloads/logs   # what it would do
+   python3 -I tools/flights_upload.py ~/Downloads/logs
+   python3 -I tools/flights_upload.py --cards
+   ```
+
+   Each log goes to the aircraft linked to its flight controller (the board line it
+   starts with), always. A log whose flight controller isn't linked to an aircraft you can
+   upload to goes to `--aircraft SERIAL` when you give one (refused if that aircraft is
+   linked to another flight controller, unless `--force-aircraft`); otherwise it's left
+   **unmatched** and its flight controller ID is printed: link it on the aircraft's page
+   and the next run files it. Logs already on the app are skipped by checksum, logs
+   changed in the last 2 minutes (`--min-age`) wait for a later run, and nothing on the card
+   is changed or deleted. Each log gets a flight the way the upload page makes one (the
+   file name as title, no pilot, your GPS-private default), one session per aircraft per
+   run, and the parser does the rest. The bytes go up with tus in 6 MB chunks, the storage
+   token in a header, never in a URL; an upload cut short is resumed by the next run.
+
+   It prints a line per file (uploaded, already there, unmatched, too new, failed) and a
+   summary; `--json` gives JSON lines, `--log FILE` appends the same lines. Exit 0 when
+   nothing failed, 1 when something did, 2 for a key or config problem. It remembers each
+   file's checksum in a state file in your cache folder, so a card that goes back in isn't
+   read end to end again, and only one run goes at a time. The key and the storage tokens
+   are never printed, not even with `--verbose`.
+4. **Card watcher on a Mac**: `tools/flights-upload/macos/install.sh` copies the uploader to
+   `~/Library/Application Support/arrow-flights/`, asks for the key if it isn't saved yet,
+   and installs a LaunchAgent that runs `--cards --notify` every time a volume is mounted.
+   Each run appends to `~/Library/Logs/arrow-flights/upload.log`; a notification says when
+   logs were uploaded, failed or left unmatched. The first card makes macOS ask whether
+   python3 may access files on a removable volume: someone at the Mac has to click Allow,
+   once (System Settings > Privacy & Security > Files and Folders, if it was refused).
+   `uninstall.sh` takes it out again. `FLIGHTS_UPLOAD_ARGS="--aircraft Q-0003"` before
+   `install.sh` adds a fallback aircraft to every run.
+5. **Companion computer**: a systemd timer uploads its log folder every 5 minutes;
+   `tools/flights-upload/linux/README.md` has the install lines.
+
+Against the local dev stack: `--api-url http://127.0.0.1:54321 --anon-key <ANON_KEY from
+supabase status>` (or `FLIGHTS_API_URL` / `FLIGHTS_ANON_KEY`). Tests: `tests/uploader/run.sh`
+(unit tests under every python3 here, then the end to end on the dev stack with the
+fixture logs and the dev parser).
+
 ## Deployment
 
 Openship project `flight-tracking` (Arrow org) builds `main` on push and serves it at
