@@ -27,6 +27,7 @@ import {
 import { supabase } from '../lib/supabase';
 import { toDatetimeLocal, fromDatetimeLocal } from '../lib/format';
 import { extractLogInfo, sha256Hex } from '../lib/binlog';
+import { aircraftByFc, aircraftLabel } from '../lib/fc';
 import { uploadFlightLog, findLogByChecksum, DuplicateLogError } from '../lib/logs';
 import { fetchWeatherAt, weatherLine, type WeatherSnapshot } from '../lib/weather';
 import { usableWeatherCoords } from '../lib/flightMetrics';
@@ -62,6 +63,9 @@ const dupFlightId = ref<string | null>(null);
 // D1: COARSE takeoff coordinate read from the log head (2 dp, ~1.1 km) —
 // weather auto-fill prefers it over the site's coordinates.
 const logCoords = ref<{ lat: number; lon: number } | null>(null);
+// v2.5: what the log's flight controller says about the aircraft
+const logFcNote = ref('');
+const logFcWarn = ref(false);
 
 // weather
 const weather = ref<WeatherSnapshot | null>(null);
@@ -120,6 +124,8 @@ async function onFilePicked(ev: Event) {
   logTimeNote.value = '';
   dupFlightId.value = null;
   logCoords.value = null;
+  logFcNote.value = '';
+  logFcWarn.value = false;
   if (!f) return;
 
   // F1: hash + look up the checksum BEFORE anything is created/uploaded.
@@ -140,9 +146,19 @@ async function onFilePicked(ev: Event) {
   }
   logChecksum.value = checksum;
 
-  const { time, source, lat, lon } = await extractLogInfo(f);
+  const { time, source, lat, lon, fcUid } = await extractLogInfo(f);
   if (logFile.value !== f) return;
   form.value.started_at = toDatetimeLocal(time);
+  // v2.5: preselect the aircraft its flight controller is linked to. Only a
+  // suggestion here: the pick stays editable (the parser flags a mismatch).
+  const matched = fcUid ? aircraftByFc(aircraft.value).get(fcUid) : undefined;
+  if (matched && writableAircraft.value.some((a) => a.id === matched.id)) {
+    form.value.aircraft_id = matched.id;
+    logFcNote.value = `Aircraft set to ${aircraftLabel(matched)}: its flight controller is linked there.`;
+  } else if (matched) {
+    logFcNote.value = `This log's flight controller is linked to ${aircraftLabel(matched)}, which you can't log flights for.`;
+    logFcWarn.value = true;
+  }
   logCoords.value = lat != null && lon != null ? { lat, lon } : null;
   logTimeNote.value =
     source === 'gps'
@@ -358,6 +374,14 @@ async function submit() {
           <router-link v-if="dupFlightId" :to="`/flights/${dupFlightId}`">
             Open the flight it belongs to →
           </router-link>
+        </p>
+        <p
+          v-if="logFcNote"
+          class="ql-file__note"
+          :class="{ 'ql-file__note--warn': logFcWarn }"
+          data-test="log-fc-note"
+        >
+          {{ logFcNote }}
         </p>
       </div>
 

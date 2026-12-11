@@ -8,6 +8,11 @@ Contract (RUN-CONTEXT "Parser" / V2-PLAN "Parser service"):
   upload sanitized copy -> set sanitized_path, status='parsed'.
   Any failure -> status='error' (never silent).
 
+v2.5: also writes the log's flight controller (flight_logs.fc_uid/fc_board,
+from its board line). A log whose flight controller is linked to another
+aircraft than its flight's still parses, with a warning in flight_logs.error.
+The parser never links a flight controller to an aircraft.
+
 Also LISTENs on channel 'flight_log_uploaded' (the pg_notify emitted by
 migration 20260810210200_helpers.sql when a row enters status='uploaded')
 to wake instantly; plain polling works without it.
@@ -80,6 +85,18 @@ def cells_for_log(conn, rec: dict) -> int | None:
         return None
 
 
+def fc_warning(conn, rec: dict, summary: dict) -> str | None:
+    """flight_logs.error text for a log filed under another aircraft than
+    the one its flight controller is linked to. Best effort: if the lookup
+    fails, the parse still lands, just without the warning."""
+    try:
+        return db.fc_mismatch(conn, rec.get("flight_id"), summary.get("fc_uid"))
+    except Exception as e:  # noqa: BLE001 - never fail a parse over this
+        conn.rollback()
+        log.warning("flight controller check failed for %s: %s", rec.get("id"), e)
+        return None
+
+
 def process_one(conn, storage: Storage, rec: dict) -> None:
     log_id = rec["id"]
     object_path = rec.get("object_path") or rec.get("path")
@@ -102,10 +119,13 @@ def process_one(conn, storage: Storage, rec: dict) -> None:
         san_obj = sanitized_object_path(object_path)
         storage.upload(san_obj, result["sanitized_path"],
                        bucket=storage.sanitized_bucket)
-        db.write_results(conn, log_id, result, sanitized_path=san_obj)
+        warning = fc_warning(conn, rec, result["summary"])
+        db.write_results(conn, log_id, result, sanitized_path=san_obj,
+                         warning=warning)
     s = result["summary"]
-    log.info("parsed log %s: dur=%.1fs health=%s", log_id,
-             s["duration_s"], s["health"]["score"])
+    log.info("parsed log %s: dur=%.1fs health=%s fc=%s%s", log_id,
+             s["duration_s"], s["health"]["score"], s.get("fc_uid"),
+             " (linked to another aircraft)" if warning else "")
 
 
 def main() -> int:

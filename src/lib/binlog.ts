@@ -3,7 +3,9 @@
  *  - sha256Hex: checksum for dedupe (flight_logs.checksum UNIQUE)
  *  - extractLogInfo: best-effort flight start from the log's own GPS
  *    time (FMT self-describing format → first GPS message with GWk > 0),
- *    plus a COARSE (2 dp) first-fix coordinate for weather auto-fill (D1).
+ *    plus a COARSE (2 dp) first-fix coordinate for weather auto-fill (D1),
+ *    plus the flight controller ID from the board line (v2.5), which the
+ *    upload pages match against aircraft.fc_uid.
  *    Falls back to the file's mtime, labelled so the UI can say which one
  *    it used. The parser refines everything server-side later.
  *  - extractLogStartTime: back-compat wrapper (time only).
@@ -79,6 +81,27 @@ export interface LogHeadInfo extends LogStartTime {
    *  found in the scanned head. */
   lat: number | null;
   lon: number | null;
+  /** Flight controller ID: the three words of the first board line,
+   *  uppercased (see parseBoardLine). Null when the scanned head has none. */
+  fcUid: string | null;
+  /** That line's board name ('Pixhawk6C', 'Pixhawk6C-arrow'). */
+  fcBoard: string | null;
+}
+
+const BOARD_LINE = /^(\S+) ([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{8}) ([0-9A-Fa-f]{8})$/;
+
+/**
+ * The board line ArduPilot writes as a MSG at log start, e.g.
+ * 'Pixhawk6C 003D004A 33335101 31313837'. The board name changes with the
+ * firmware build ('Pixhawk6C-arrow' on another unit); the three words are the
+ * MCU's unique ID and don't, so they're the flight controller ID, stored
+ * uppercased with single spaces (aircraft.fc_uid, flight_logs.fc_uid). The
+ * parser reads it the same way (parser/arrow_parser/fc.py).
+ */
+export function parseBoardLine(text: string): { fcUid: string; fcBoard: string } | null {
+  const m = BOARD_LINE.exec(text);
+  if (!m) return null;
+  return { fcBoard: m[1], fcUid: [m[2], m[3], m[4]].join(' ').toUpperCase() };
 }
 
 /** Back-compat wrapper: start time only. */
@@ -90,17 +113,14 @@ export async function extractLogStartTime(file: File): Promise<LogStartTime> {
 /**
  * Walk the head of the log: collect FMT definitions, then decode GPS
  * messages until one carries a valid GPS week (start time) — the same
- * message's Lat/Lng, when plausible, yields the coarse takeoff coordinate.
- * Unknown message types force a resync scan for the next 0xA3 0x95 header.
+ * message's Lat/Lng, when plausible, yields the coarse takeoff coordinate —
+ * and MSG messages until the first board line. Unknown message types force a
+ * resync scan for the next 0xA3 0x95 header.
  */
 export async function extractLogInfo(file: File): Promise<LogHeadInfo> {
-  const fallback: LogHeadInfo = {
-    time: new Date(file.lastModified),
-    source: 'mtime',
-    lat: null,
-    lon: null,
-  };
-  let result: LogHeadInfo | null = null;
+  let gps: LogStartTime & { lat: number | null; lon: number | null } | null = null;
+  let fix = false;
+  let board: { fcUid: string; fcBoard: string } | null = null;
   try {
     const head = new Uint8Array(
       await file.slice(0, Math.min(SCAN_BYTES, file.size)).arrayBuffer(),
@@ -133,28 +153,54 @@ export async function extractLogInfo(file: File): Promise<LogHeadInfo> {
         i += 3; // unknown type: resync on next header
         continue;
       }
-      if (fmt.name === 'GPS' && i + fmt.length <= head.length) {
+      if (fmt.name === 'GPS' && !fix && i + fmt.length <= head.length) {
         const g = decodeGpsMsg(view, head, i + 3, fmt);
         if (g) {
-          if (!result) {
-            result = { time: g.time, source: 'gps', lat: null, lon: null };
+          if (!gps) {
+            gps = { time: g.time, source: 'gps', lat: null, lon: null };
           }
           if (g.lat != null && g.lon != null) {
             // D1 PRIVACY: coarsen to 2 dp before the value leaves here.
-            result.lat = Math.round(g.lat * 100) / 100;
-            result.lon = Math.round(g.lon * 100) / 100;
-            return result;
+            gps.lat = Math.round(g.lat * 100) / 100;
+            gps.lon = Math.round(g.lon * 100) / 100;
+            fix = true;
           }
           // time acquired but no position lock yet — keep scanning the
           // head for the first plausible fix.
         }
+      } else if (fmt.name === 'MSG' && !board && i + fmt.length <= head.length) {
+        const text = decodeMessageText(head, i + 3, fmt);
+        if (text != null) board = parseBoardLine(text);
       }
+      // The board line comes first in every log seen so far, so this rarely
+      // reads further than the GPS fix did on its own.
+      if (fix && board) break;
       i += fmt.length;
     }
   } catch {
-    // unreadable head → fall through to mtime
+    // unreadable head → fall through to mtime / no board line
   }
-  return result ?? fallback;
+  return {
+    ...(gps ?? { time: new Date(file.lastModified), source: 'mtime', lat: null, lon: null }),
+    fcUid: board?.fcUid ?? null,
+    fcBoard: board?.fcBoard ?? null,
+  };
+}
+
+/** A MSG message's text (its 'Message' column), or null if undecodable. */
+function decodeMessageText(bytes: Uint8Array, payloadStart: number, fmt: MsgFormat): string | null {
+  let off = payloadStart;
+  for (let f = 0; f < fmt.format.length && f < fmt.columns.length; f++) {
+    const ch = fmt.format[f];
+    const size = TYPE_SIZES[ch];
+    if (!size) return null; // unknown field char — bail out safely
+    if (off + size > bytes.length) return null;
+    if (fmt.columns[f] === 'Message' && (ch === 'Z' || ch === 'N' || ch === 'n')) {
+      return readCString(bytes, off, size);
+    }
+    off += size;
+  }
+  return null;
 }
 
 function decodeGpsMsg(

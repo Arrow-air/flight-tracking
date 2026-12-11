@@ -85,6 +85,32 @@ under RLS, so do not add precision; the DB column is `numeric(5,2)` as
 defense in depth, and the sanitize verifier fails any sanitized file that
 still parses to a takeoff coordinate.
 
+## Flight controller ID (v2.5)
+
+ArduPilot starts every log with a board line, a MSG like
+`Pixhawk6C 003D004A 33335101 31313837`. The board name changes with the
+firmware build (`Pixhawk6C-arrow` on another unit); the three words are the
+MCU's unique ID, so they identify the flight controller (`arrow_parser/fc.py`;
+`src/lib/binlog.ts` reads it the same way in the browser). On every parse the
+watcher writes `flight_logs.fc_uid` (the three words, uppercased) and
+`fc_board`, both null for a log without a board line. When `fc_uid` is linked
+to another aircraft than the log's flight (`aircraft.fc_uid`), the log is still
+parsed and `flight_logs.error` gets `This log came from flight controller <uid>,
+which is linked to <aircraft>.`, which the flight card and the log status page
+show as a warning. The parser never sets `aircraft.fc_uid`.
+
+`backfill_fc.py` fills `fc_uid` / `fc_board` for logs parsed before v2.5,
+reading only the first 2 MB of each raw object (HTTP Range), then suggests and
+applies aircraft links. Dry run unless `--write`; same env as the watcher:
+
+    python backfill_fc.py [--limit N] [--write]   # logs without fc_uid
+    python backfill_fc.py --suggest               # per aircraft + conflicts
+    python backfill_fc.py --apply-aircraft [--write]
+
+`--apply-aircraft` links an aircraft to its newest log's flight controller only
+when the aircraft has none yet, no other aircraft is linked to it, and it isn't
+also the newest on another aircraft.
+
 ## Tests
 
 `cd parser && .venv/bin/python -m pytest` (deps:

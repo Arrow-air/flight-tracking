@@ -15,6 +15,7 @@ from typing import Any
 
 from pymavlink import mavutil
 
+from .fc import board_line
 from .health import compute_health
 
 # Message types consumed for the summary pass.
@@ -228,6 +229,9 @@ def parse_log(path: str, cells: int | None = None) -> dict[str, Any]:
     params: dict[str, float] = {}
     msg_counts: dict[str, int] = {}
     vehicle = None
+    # flight controller ID from the first board line (fc.py)
+    fc_uid = None
+    fc_board = None
 
     # arm-state transitions from EV 10/11 and ARM.ArmState; intervals are
     # assembled post-loop (real logs often START already armed because
@@ -433,6 +437,10 @@ def parse_log(path: str, cells: int | None = None) -> dict[str, Any]:
                     if veh in txt:
                         vehicle = veh
                         break
+            if fc_uid is None:
+                board = board_line(txt)
+                if board:
+                    fc_board, fc_uid = board
 
     log_duration_s = ((t_max_us - t_min_us) / 1e6
                       if t_min_us is not None and t_max_us is not None else 0.0)
@@ -514,6 +522,9 @@ def parse_log(path: str, cells: int | None = None) -> dict[str, Any]:
         "takeoff_lon": round(first_fix[1], 2) if first_fix else None,
         "start_time_utc": first_ts_unix,
         "vehicle": vehicle,
+        # written to flight_logs (db.write_results), not flight_log_summary
+        "fc_uid": fc_uid,
+        "fc_board": fc_board,
         "battery": battery,
         "modes": modes,
         "events": events,

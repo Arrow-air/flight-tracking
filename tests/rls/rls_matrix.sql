@@ -18,6 +18,8 @@
 --      unavoidable silent case (UPDATE through USING-filtered rows) reports an
 --      accurate 0 rowcount so the API layer can detect it
 --   5  audit_log coverage (trigger-fed on core tables) + immutability
+--   fc flight controller ID (v2.5): who may set aircraft.fc_uid, one aircraft
+--      per ID, stored form only
 -- =============================================================================
 
 drop schema if exists tests_rls cascade;
@@ -828,6 +830,151 @@ begin
   end;
   perform tests_rls.unimpersonate();
   perform tests_rls.record('2', 'T50- operator self-promotion to admin denied', ok, d);
+end $$;
+
+-- =============================================================================
+-- FC — v2.5 flight controller ID (migration 20261211120000). aircraft.fc_uid
+-- rides on the existing "operators manufacturers update aircraft" policy:
+-- operators of that aircraft, manufacturers and admins may set it, nobody
+-- else. One aircraft per ID (partial unique index), stored form enforced.
+-- Added with v2.5; T01-T50 above are unchanged.
+-- =============================================================================
+
+-- T51 [fc+] operator links a flight controller to the aircraft they control
+do $$
+declare ok bool; d text; rc int;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('oper'));
+  begin
+    update public.aircraft set fc_uid = '003D004A 33335101 31313837' where id = tests_rls.fid('ac1');
+    get diagnostics rc = row_count;
+    ok := (rc = 1); d := 'row_count=' || rc;
+  exception when others then ok := false; d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  perform tests_rls.record('fc', 'T51+ operator sets fc_uid on controlled aircraft', ok, d);
+end $$;
+
+-- T52 [fc-] operator cannot link one to an aircraft they don't control: the
+-- USING filter hides the row (row_count 0, the T37 contract), nothing changes
+do $$
+declare ok bool; d text; rc int; v text;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('oper'));
+  begin
+    update public.aircraft set fc_uid = '00470043 33335105 33313737' where id = tests_rls.fid('ac2');
+    get diagnostics rc = row_count;
+    d := 'row_count=' || rc;
+  exception when others then rc := -1; d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  select fc_uid into v from public.aircraft where id = tests_rls.fid('ac2');
+  ok := (rc = 0 or d like '42501%') and v is null;
+  perform tests_rls.record('fc', 'T52- operator fc_uid on unassigned aircraft: 0 rows, unchanged', ok,
+                           d || ', fc_uid=' || coalesce(v, 'NULL'));
+end $$;
+
+-- T53 [fc+] manufacturer (Julius, not an operator of ac2) may set it
+do $$
+declare ok bool; d text; rc int;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('julius'));
+  begin
+    update public.aircraft set fc_uid = '00470043 33335105 33313737' where id = tests_rls.fid('ac2');
+    get diagnostics rc = row_count;
+    ok := (rc = 1); d := 'row_count=' || rc;
+  exception when others then ok := false; d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  perform tests_rls.record('fc', 'T53+ manufacturer sets fc_uid on any aircraft', ok, d);
+end $$;
+
+-- T54 [fc-] one aircraft per flight controller: even an admin can't put ac1's
+-- ID on ac2 (23505 from the partial unique index)
+do $$
+declare ok bool; d text;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('thomas'));
+  begin
+    update public.aircraft set fc_uid = '003D004A 33335101 31313837' where id = tests_rls.fid('ac2');
+    ok := false; d := 'duplicate fc_uid ACCEPTED';
+  exception when others then ok := (sqlstate = '23505'); d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  perform tests_rls.record('fc', 'T54- same fc_uid on two aircraft rejected (23505)', ok, d);
+end $$;
+
+-- T55 [fc-] only the stored form (uppercase, single spaces) gets in
+do $$
+declare ok bool := true; d text := ''; bad text;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('thomas'));
+  foreach bad in array array['003d004a 33335101 31313837', '003D004A  33335101 31313837',
+                             'Pixhawk6C 003D004A 33335101 31313837', '003D004A 33335101'] loop
+    begin
+      update public.aircraft set fc_uid = bad where id = tests_rls.fid('ac1');
+      ok := false; d := d || 'ACCEPTED ' || bad || '; ';
+    exception when others then
+      ok := ok and sqlstate = '23514'; d := d || sqlstate || ' ';
+    end;
+  end loop;
+  perform tests_rls.unimpersonate();
+  perform tests_rls.record('fc', 'T55- malformed fc_uid rejected by check (23514)', ok, d);
+end $$;
+
+-- T56 [fc+] moving a flight controller: clear it on the old aircraft, then
+-- set it on the new one (admin); aircraft without one coexist (NULLs)
+do $$
+declare ok bool; d text; v1 text; v2 text;
+begin
+  perform tests_rls.impersonate(tests_rls.fid('thomas'));
+  begin
+    update public.aircraft set fc_uid = null where id = tests_rls.fid('ac1');
+    update public.aircraft set fc_uid = null where id = tests_rls.fid('ac2');
+    update public.aircraft set fc_uid = '003D004A 33335101 31313837' where id = tests_rls.fid('ac2');
+    ok := true; d := 'moved';
+  exception when others then ok := false; d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  select fc_uid into v1 from public.aircraft where id = tests_rls.fid('ac1');
+  select fc_uid into v2 from public.aircraft where id = tests_rls.fid('ac2');
+  ok := ok and v1 is null and v2 = '003D004A 33335101 31313837';
+  perform tests_rls.record('fc', 'T56+ flight controller moved: cleared on ac1, set on ac2', ok,
+                           d || ' ac1=' || coalesce(v1, 'NULL') || ' ac2=' || coalesce(v2, 'NULL'));
+end $$;
+
+-- T57 [fc-] anon can't link anything
+do $$
+declare ok bool; d text; rc int;
+begin
+  perform tests_rls.impersonate_anon();
+  begin
+    update public.aircraft set fc_uid = '00470043 33335105 33313737' where id = tests_rls.fid('ac1');
+    get diagnostics rc = row_count;
+    ok := (rc = 0); d := 'row_count=' || rc;
+  exception when others then ok := true; d := sqlstate || ': ' || sqlerrm;
+  end;
+  perform tests_rls.unimpersonate();
+  ok := ok and (select fc_uid from public.aircraft where id = tests_rls.fid('ac1')) is null;
+  perform tests_rls.record('fc', 'T57- anon cannot set fc_uid', ok, d);
+end $$;
+
+-- T58 [fc] flight_logs.fc_uid / fc_board: what the parser writes (service
+-- context) lands; the same check keeps out anything but the stored form
+do $$
+declare ok bool; d text;
+begin
+  update public.flight_logs set fc_uid = '003D004A 33335101 31313837', fc_board = 'Pixhawk6C'
+   where id = tests_rls.fid('l1');
+  begin
+    update public.flight_logs set fc_uid = 'Pixhawk6C 003D004A 33335101 31313837'
+     where id = tests_rls.fid('l1');
+    ok := false; d := 'malformed log fc_uid ACCEPTED';
+  exception when others then ok := (sqlstate = '23514'); d := sqlstate || ': ' || sqlerrm;
+  end;
+  ok := ok and exists (select 1 from public.flight_logs where id = tests_rls.fid('l1')
+                         and fc_uid = '003D004A 33335101 31313837' and fc_board = 'Pixhawk6C');
+  perform tests_rls.record('fc', 'T58 flight_logs fc_uid/fc_board stored; malformed rejected', ok, d);
 end $$;
 
 -- =============================================================================

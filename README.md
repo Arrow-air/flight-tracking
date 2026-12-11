@@ -25,6 +25,13 @@ npm run dev
 
 `npm run build` produces a static bundle in `dist/`. `npm run typecheck` runs vue-tsc.
 
+The local Supabase stack runs on the CLI's defaults: there is no
+`supabase/config.toml`, so the CLI names the project after the checkout's
+directory (`flight-tracking`, containers `supabase_*_flight-tracking`, API on
+54321, Postgres on 54322). Run `supabase db reset` and `tests/rls/run.sh` from a
+checkout with that directory name; from a worktree named anything else they
+look for a stack that isn't there.
+
 ## Authentication
 
 Email/password auth (GoTrue) is always on. **GitHub OAuth** is feature-flagged in the

@@ -4,9 +4,17 @@
  * defaults once (aircraft / pilot / site), and every file becomes a flight
  * stub timed from the log's own GPS clock (fallback: file mtime) with the
  * log queued for the parser. Near-zero typing; details editable later on
- * each flight card. All stubs share a session_id (the "day" grouping).
+ * each flight card. Stubs of one aircraft share a session_id (the "day"
+ * grouping).
+ *
+ * v2.5: each file goes to the aircraft its flight controller is linked to
+ * (aircraft.fc_uid, matched on the log's board line), so the batch's aircraft
+ * pick only covers files that didn't match. A match on an aircraft this user
+ * can't upload to is skipped with a message, never sent to fail. A flight
+ * controller no aircraft has is only linked when the user leaves the
+ * "Link flight controller" box ticked.
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import AppShell from '../components/AppShell.vue';
 import AppBadge from '../components/ui/AppBadge.vue';
 import AppButton from '../components/ui/AppButton.vue';
@@ -15,20 +23,37 @@ import AppTable from '../components/ui/AppTable.vue';
 import type { TableColumn } from '../components/ui/AppTable.vue';
 import AlertBanner from '../components/AlertBanner.vue';
 import { auth, isAdmin, userId } from '../lib/auth';
-import { insertRow, selectRows, type Aircraft, type Flight, type Profile, type Site } from '../lib/db';
+import {
+  insertRow,
+  selectRows,
+  updateRow,
+  type Aircraft,
+  type Flight,
+  type Profile,
+  type Site,
+} from '../lib/db';
 import { supabase } from '../lib/supabase';
-import { extractLogStartTime, sha256Hex } from '../lib/binlog';
+import { extractLogInfo, sha256Hex } from '../lib/binlog';
 import { uploadFlightLog, findLogByChecksum, DuplicateLogError } from '../lib/logs';
+import {
+  aircraftByFc,
+  aircraftLabel,
+  fcTakenMessage,
+  fileTarget,
+  linkOffer,
+  sessionIds,
+  type FileTarget,
+} from '../lib/fc';
 import { fmtBytes, fmtDateTime } from '../lib/format';
 
 type ItemState =
   | 'hashing'
   | 'queued'
-  | 'timing'
   | 'creating'
   | 'uploading'
   | 'done'
   | 'duplicate'
+  | 'skipped'
   | 'failed';
 
 interface Item {
@@ -37,6 +62,10 @@ interface Item {
   checksum: string | null;
   startTime: Date | null;
   timeSource: 'gps' | 'mtime' | null;
+  /** From the log's board line; null when its head has none. */
+  fcUid: string | null;
+  /** Where its flight stub was created (set once filed). */
+  filed: FileTarget<Aircraft> | null;
   flightId: string | null;
   message: string;
 }
@@ -64,14 +93,54 @@ const dragOver = ref(false);
 const writableAircraft = computed(() =>
   isAdmin.value ? aircraft.value : aircraft.value.filter((a) => auth.operatorOf.includes(a.id)),
 );
+const writableIds = computed(() => new Set(writableAircraft.value.map((a) => a.id)));
+
+// Matching uses every aircraft (fleet-visible), not only writable ones, so a
+// log from someone else's aircraft is recognised and skipped instead of being
+// filed under the batch pick.
+const byFc = computed(() => aircraftByFc(aircraft.value));
+const batchAircraft = computed(
+  () => aircraft.value.find((a) => a.id === defaults.value.aircraft_id) ?? null,
+);
+
+function targetOf(item: Item): FileTarget<Aircraft> {
+  return fileTarget(item.fcUid, byFc.value, (id) => writableIds.value.has(id), batchAircraft.value);
+}
+
+/** Still to be filed by the next "Create" (a failed one is retried). */
+function isPending(item: Item): boolean {
+  return item.state === 'queued' || item.state === 'failed';
+}
+
+const pending = computed(() => items.value.filter(isPending));
+const unmatched = computed(() => pending.value.filter((i) => targetOf(i).via === 'batch'));
+const runnableCount = computed(() => pending.value.filter((i) => !targetOf(i).blocked).length);
+/** The batch's aircraft pick is needed only for files that didn't match. */
+const needsBatchAircraft = computed(() => unmatched.value.length > 0);
+
+const offer = computed(() =>
+  linkOffer(unmatched.value.map((i) => i.fcUid), byFc.value, batchAircraft.value),
+);
+// "on by default": ticked again whenever the offer changes
+const linkFc = ref(true);
+watch(
+  () => (offer.value?.kind === 'link' ? `${offer.value.fcUid}|${offer.value.aircraft.id}` : ''),
+  () => {
+    linkFc.value = true;
+  },
+);
+
+async function loadAircraft() {
+  aircraft.value = await selectRows<Aircraft[]>(
+    supabase.from('aircraft').select('*, aircraft_types(name)').order('serial'),
+    'load aircraft',
+  );
+}
 
 onMounted(async () => {
   try {
-    [aircraft.value, sites.value, profiles.value] = await Promise.all([
-      selectRows<Aircraft[]>(
-        supabase.from('aircraft').select('*, aircraft_types(name)').order('serial'),
-        'load aircraft',
-      ),
+    [, sites.value, profiles.value] = await Promise.all([
+      loadAircraft(),
       // F2: sites dropdown is scoped server-side by RLS (own + public +
       // admin) — no operator edge exists on sites in the schema.
       selectRows<Site[]>(supabase.from('sites').select('*').order('name'), 'load sites'),
@@ -103,6 +172,8 @@ function addFiles(list: FileList | File[] | null) {
       checksum: null,
       startTime: null,
       timeSource: null,
+      fcUid: null,
+      filed: null,
       flightId: null,
       message: '',
     });
@@ -112,7 +183,11 @@ function addFiles(list: FileList | File[] | null) {
   }
 }
 
-/** F1 pre-upload dedupe: dupes get flagged/skipped before processAll runs. */
+/**
+ * F1 pre-upload dedupe: dupes get flagged/skipped before processAll runs.
+ * Then the log head: start time, and the flight controller that decides
+ * which aircraft the file goes to, both known before anything is created.
+ */
 async function screenItem(item: Item) {
   try {
     item.checksum = await sha256Hex(item.file);
@@ -129,11 +204,14 @@ async function screenItem(item: Item) {
       item.message = 'Already uploaded — will be skipped.';
       return;
     }
-    item.state = 'queued';
   } catch {
     // best-effort pre-check: the unique checksum index still catches dupes
-    item.state = 'queued';
   }
+  const info = await extractLogInfo(item.file);
+  item.startTime = info.time;
+  item.timeSource = info.source;
+  item.fcUid = info.fcUid;
+  item.state = 'queued';
 }
 
 function onDrop(ev: DragEvent) {
@@ -145,60 +223,126 @@ function onPick(ev: Event) {
   addFiles((ev.target as HTMLInputElement).files);
 }
 
+/** The ticked "Link flight controller" box: set aircraft.fc_uid first. */
+async function linkFlightController(fcUid: string, target: Aircraft): Promise<boolean> {
+  try {
+    const row = await updateRow<Aircraft>(
+      'aircraft',
+      target.id,
+      { fc_uid: fcUid },
+      `link flight controller ${fcUid} to ${target.serial}`,
+    );
+    target.fc_uid = row.fc_uid ?? fcUid;
+    return true;
+  } catch (e) {
+    // Most likely linked elsewhere meanwhile: reload so every file shows
+    // where it would go now, and upload nothing until they look again.
+    await loadAircraft().catch(() => undefined);
+    const holder = byFc.value.get(fcUid) ?? null;
+    const taken = fcTakenMessage(e, holder);
+    error.value = taken
+      ? `Flight controller ${fcUid}: ${taken} Nothing was uploaded; check where each file goes now.`
+      : e instanceof Error
+        ? e.message
+        : String(e);
+    return false;
+  }
+}
+
 async function processAll() {
   error.value = '';
-  if (!defaults.value.aircraft_id) {
-    error.value = 'Pick a default aircraft for the batch first.';
+  if (needsBatchAircraft.value && !defaults.value.aircraft_id) {
+    error.value = 'Pick an aircraft for the files no flight controller matches.';
     return;
   }
   running.value = true;
-  const sessionId = crypto.randomUUID();
-  for (const item of items.value) {
-    if (item.state !== 'queued' && item.state !== 'failed') continue;
-    try {
-      item.state = 'timing';
-      const { time, source } = await extractLogStartTime(item.file);
-      item.startTime = time;
-      item.timeSource = source;
-
-      item.state = 'creating';
-      const flight = await insertRow<Flight>('flights', {
-        aircraft_id: defaults.value.aircraft_id,
-        pilot_id: defaults.value.pilot_id || null,
-        site_id: defaults.value.site_id || null,
-        started_at: time.toISOString(),
-        // P7: shared batch title when set (same trim-or-fallback semantics
-        // as QuickLog's title insert); blank = the per-file default.
-        title: defaults.value.title.trim() || `Bulk dump · ${item.file.name}`,
-        session_id: sessionId,
-        gps_private: defaults.value.gps_private,
-      }, `create flight stub for ${item.file.name}`);
-      item.flightId = flight.id;
-
-      item.state = 'uploading';
-      await uploadFlightLog(flight.id, item.file, item.checksum ?? undefined);
-      item.state = 'done';
-      item.message = 'Flight stub created, log queued for parsing.';
-    } catch (e) {
-      if (e instanceof DuplicateLogError) {
-        item.state = 'duplicate';
-        item.message = e.message;
-      } else {
+  try {
+    const o = offer.value;
+    if (o?.kind === 'link' && linkFc.value && !(await linkFlightController(o.fcUid, o.aircraft))) {
+      return;
+    }
+    const sessionFor = sessionIds();
+    for (const item of items.value) {
+      if (!isPending(item)) continue;
+      const target = targetOf(item);
+      if (target.blocked) {
+        item.state = 'skipped';
+        item.message = `${target.blocked} Skipped.`;
+        continue;
+      }
+      if (!target.aircraft) {
         item.state = 'failed';
-        item.message = e instanceof Error ? e.message : String(e);
+        item.message = 'Pick an aircraft for the batch first.';
+        continue;
+      }
+      try {
+        const time = item.startTime ?? new Date(item.file.lastModified);
+        item.state = 'creating';
+        const flight = await insertRow<Flight>('flights', {
+          aircraft_id: target.aircraft.id,
+          pilot_id: defaults.value.pilot_id || null,
+          site_id: defaults.value.site_id || null,
+          started_at: time.toISOString(),
+          // P7: shared batch title when set (same trim-or-fallback semantics
+          // as QuickLog's title insert); blank = the per-file default.
+          title: defaults.value.title.trim() || `Bulk dump · ${item.file.name}`,
+          session_id: sessionFor(target.aircraft.id),
+          gps_private: defaults.value.gps_private,
+        }, `create flight stub for ${item.file.name}`);
+        item.flightId = flight.id;
+        item.filed = target;
+
+        item.state = 'uploading';
+        await uploadFlightLog(flight.id, item.file, item.checksum ?? undefined);
+        item.state = 'done';
+        item.message = 'Flight stub created, log queued for parsing.';
+      } catch (e) {
+        if (e instanceof DuplicateLogError) {
+          item.state = 'duplicate';
+          item.message = e.message;
+        } else {
+          item.state = 'failed';
+          item.message = e instanceof Error ? e.message : String(e);
+        }
       }
     }
+  } finally {
+    running.value = false;
   }
-  running.value = false;
 }
 
 const columns: TableColumn[] = [
   { key: 'name', label: 'File', mono: true },
   { key: 'size', label: 'Size', width: '90px', align: 'right', mono: true },
   { key: 'time', label: 'Start time', width: '190px', mono: true },
+  { key: 'aircraft', label: 'Aircraft', width: '200px' },
   { key: 'state', label: 'Status', width: '130px' },
   { key: 'message', label: 'Detail' },
 ];
+
+interface AircraftCell {
+  label: string;
+  how: string;
+}
+
+/** The Aircraft cell: where the file goes (or went), and why. */
+function aircraftCell(i: Item): AircraftCell {
+  if (i.state === 'hashing') return { label: '…', how: '' };
+  if (i.state === 'duplicate') return { label: '—', how: '' };
+  const t = i.filed ?? (isPending(i) || i.state === 'skipped' ? targetOf(i) : null);
+  if (!t) return { label: '—', how: '' };
+  if (t.blocked) return { label: '—', how: 'not yours' };
+  if (!t.aircraft) return { label: '—', how: 'pick an aircraft above' };
+  return {
+    label: aircraftLabel(t.aircraft),
+    how: t.via === 'fc' ? 'matched by flight controller' : 'batch pick',
+  };
+}
+
+function blockedNote(i: Item): string | null {
+  const why = targetOf(i).blocked;
+  return why ? `${why} It will be skipped.` : null;
+}
 
 const rows = computed(() =>
   items.value.map((i, idx) => ({
@@ -208,8 +352,10 @@ const rows = computed(() =>
     time: i.startTime
       ? `${fmtDateTime(i.startTime.toISOString())}${i.timeSource === 'mtime' ? ' (mtime)' : ''}`
       : '—',
+    aircraft: aircraftCell(i),
+    fcUid: i.fcUid,
     state: i.state,
-    message: i.message || '—',
+    message: i.message || (isPending(i) ? blockedNote(i) : null) || '—',
     flightId: i.flightId,
   })),
 );
@@ -217,19 +363,16 @@ const rows = computed(() =>
 const stateVariant: Record<ItemState, 'neutral' | 'info' | 'warning' | 'success' | 'danger'> = {
   hashing: 'info',
   queued: 'neutral',
-  timing: 'info',
   creating: 'info',
   uploading: 'warning',
   done: 'success',
   duplicate: 'warning',
+  skipped: 'warning',
   failed: 'danger',
 };
 
 const doneCount = computed(() => items.value.filter((i) => i.state === 'done').length);
 const hashingCount = computed(() => items.value.filter((i) => i.state === 'hashing').length);
-const queuedCount = computed(
-  () => items.value.filter((i) => i.state === 'queued' || i.state === 'failed').length,
-);
 </script>
 
 <template>
@@ -238,7 +381,8 @@ const queuedCount = computed(
       <h1>Bulk upload</h1>
       <p class="page-header__description">
         End of the day? Drop every log at once. Each file becomes a flight
-        stub timed from the log itself — add details later if you want.
+        stub timed from the log itself, under the aircraft its flight
+        controller is linked to — add details later if you want.
       </p>
     </div>
 
@@ -260,7 +404,9 @@ const queuedCount = computed(
         v-model="defaults.aircraft_id"
         as="select"
         label="Aircraft"
-        required
+        :required="needsBatchAircraft"
+        hint="For files no flight controller matches"
+        data-test="bulk-aircraft"
         :options="[
           { label: 'Select aircraft…', value: '' },
           ...writableAircraft.map((a) => ({
@@ -308,22 +454,52 @@ const queuedCount = computed(
 
     <div v-if="items.length" class="bulk-actions">
       <span class="mono-label">{{ items.length }} file(s) staged</span>
-      <AppButton
-        :disabled="running || !defaults.aircraft_id || hashingCount > 0 || queuedCount === 0"
-        data-test="start-bulk"
-        @click="processAll"
-      >
-        {{
-          running
-            ? 'Processing…'
-            : hashingCount > 0
-              ? 'Checking for duplicates…'
-              : `Create ${queuedCount} flight stub(s)`
-        }}
-      </AppButton>
+      <div class="bulk-actions__go">
+        <AppInput
+          v-if="offer?.kind === 'link'"
+          v-model="linkFc"
+          as="checkbox"
+          :label="`Link flight controller ${offer.fcUid} to ${aircraftLabel(offer.aircraft)}`"
+          :disabled="running"
+          data-test="link-fc"
+        />
+        <p v-else-if="offer?.kind === 'several'" class="bulk-actions__note" data-test="link-fc-several">
+          These files come from {{ offer.count }} flight controllers no aircraft has, so none
+          gets linked. Link one on its aircraft page.
+        </p>
+        <AppButton
+          :disabled="
+            running ||
+            hashingCount > 0 ||
+            runnableCount === 0 ||
+            (needsBatchAircraft && !defaults.aircraft_id)
+          "
+          data-test="start-bulk"
+          @click="processAll"
+        >
+          {{
+            running
+              ? 'Processing…'
+              : hashingCount > 0
+                ? 'Checking for duplicates…'
+                : `Create ${runnableCount} flight stub(s)`
+          }}
+        </AppButton>
+      </div>
     </div>
 
     <AppTable v-if="items.length" :columns="columns" :rows="rows" row-key="id">
+      <template #cell-aircraft="{ row, value }">
+        <span
+          class="bulk-aircraft"
+          :title="row.fcUid ? `Flight controller ${row.fcUid}` : 'No board line in this log'"
+        >
+          <span>{{ (value as AircraftCell).label }}</span>
+          <span v-if="(value as AircraftCell).how" class="bulk-aircraft__how">
+            {{ (value as AircraftCell).how }}
+          </span>
+        </span>
+      </template>
       <template #cell-state="{ value }">
         <AppBadge :variant="stateVariant[value as ItemState]" square dot>{{ value }}</AppBadge>
       </template>
@@ -403,5 +579,32 @@ const queuedCount = computed(
   justify-content: space-between;
   gap: 1rem;
   margin-bottom: 1rem;
+}
+
+.bulk-actions__go {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.bulk-actions__note {
+  margin: 0;
+  max-width: 34rem;
+  font-size: 13px;
+  color: var(--status-warning-text, #92400e);
+}
+
+.bulk-aircraft {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.bulk-aircraft__how {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--docs-text-muted);
 }
 </style>

@@ -12,7 +12,7 @@ COPY parser/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY parser/arrow_parser/ arrow_parser/
-COPY parser/run.py parser/watcher.py ./
+COPY parser/run.py parser/watcher.py parser/backfill_fc.py ./
 # host checkouts may have 0600 perms; make readable for the runtime user
 RUN chmod -R a+rX /app
 

@@ -89,9 +89,9 @@ const rows = computed(() =>
       l.status === 'error'
         ? l.error ?? 'parse failed'
         : l.status === 'parsed'
-          ? l.sanitized_path
-            ? 'summary + sanitized copy ready'
-            : 'summary ready'
+          ? // v2.5: the parser's warning, e.g. a flight controller linked elsewhere
+            l.error ??
+            (l.sanitized_path ? 'summary + sanitized copy ready' : 'summary ready')
           : l.status === 'parsing'
             ? 'parser working…'
             : l.status === 'uploading'
@@ -99,6 +99,7 @@ const rows = computed(() =>
                 ? 'upload never finished — re-attach the .bin on its flight'
                 : 'upload in progress'
               : 'waiting for parser',
+    warn: l.status === 'parsed' && !!l.error,
     flightId: l.flight_id,
   })),
 );
@@ -144,6 +145,11 @@ const counts = computed(() => {
       <template #cell-status="{ value }">
         <AppBadge :status="value as any" square dot>{{ value }}</AppBadge>
       </template>
+      <template #cell-detail="{ row, value }">
+        <span :class="{ 'log-warning': row.warn }" :data-test="row.warn ? 'log-warning' : undefined">
+          {{ value }}
+        </span>
+      </template>
     </AppTable>
   </AppShell>
 </template>
@@ -159,5 +165,9 @@ const counts = computed(() => {
 
 .log-counts .mono-label {
   margin-left: auto;
+}
+
+.log-warning {
+  color: var(--status-warning-text, #92400e);
 }
 </style>

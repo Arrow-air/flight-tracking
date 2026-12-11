@@ -38,6 +38,8 @@ export interface Aircraft {
   built_at: string | null;
   created_by: string;
   created_at: string;
+  /** v2.5 (migration 20261211120000): flight controller ID, see fc.ts. */
+  fc_uid?: string | null;
   aircraft_types?: AircraftType;
 }
 
@@ -88,7 +90,12 @@ export interface FlightLog {
   uploaded_by: string;
   uploaded_at: string;
   status: FlightLogStatus;
+  /** The failure for status 'error'. On a 'parsed' log: the parser's warning
+   *  (v2.5: its flight controller is linked to another aircraft). */
   error: string | null;
+  /** v2.5: the parser's read of the log's board line. */
+  fc_uid?: string | null;
+  fc_board?: string | null;
 }
 
 export interface HealthCheck {

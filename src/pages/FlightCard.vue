@@ -712,6 +712,9 @@ function durationTitle(s: FlightLogSummary): string {
         <p v-else-if="l.status !== 'parsed'" class="fc-muted">
           {{ l.status === 'parsing' ? 'Parser is working on this log…' : 'Waiting for the parser…' }}
         </p>
+        <!-- v2.5: a parsed log can carry the parser's warning in the same
+             column, e.g. its flight controller is linked to another aircraft -->
+        <AlertBanner v-else-if="l.error" kind="warning" :message="l.error" data-test="log-warning" />
 
         <div
           v-if="l.status === 'error' || l.status === 'uploading'"
