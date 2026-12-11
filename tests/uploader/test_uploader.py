@@ -524,6 +524,22 @@ class TestCli(CliCase):
         self.assertEqual([p for _, p, _, _ in self.api.requests[before:]],
                          ["/rest/v1/rpc/key_whoami", "/rest/v1/rpc/key_known_checksums"])
 
+    def test_too_big_is_reported_not_failed(self):
+        # over the app's limit: no retry can upload it, so it's not a failure
+        path = self.log("00000003.BIN", size=50_000)
+        os.truncate(path, 400 * 1024 * 1024 + 1)  # sparse: nothing is written
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        p = self.cli(self.logs)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        lines = self.lines(p)
+        self.assertTrue(lines[0].startswith(f"too big        {path}  400.0 MB is over the app's 400 MB limit"),
+                        lines[0])
+        self.assertEqual(lines[-1], "0 uploaded, 0 already there, 0 unmatched, 0 too new, 0 failed, 1 too big")
+        self.assertEqual(self.api.calls("key_begin_upload"), [])
+        j = self.cli(self.logs, "--json")
+        self.assertEqual(json.loads(self.lines(j)[-1])["summary"]["too_big"], 1)
+
     def test_unmatched_then_fallback(self):
         f = self.log("00000003.BIN", uid=UNKNOWN, board="Pixhawk6C-arrow")
         p = self.cli(self.logs)

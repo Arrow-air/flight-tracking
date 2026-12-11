@@ -69,7 +69,9 @@ USER_AGENT = f"arrow-flights-upload/{VERSION} (python {sys.version.split()[0]})"
 # What the server takes (migration 20261211130000_v26_upload_keys.sql):
 # key_known_checksums answers up to 1000 at a time, key_begin_upload refuses
 # files over storage's 400 MB limit, and storage's tus endpoint wants 6 MB
-# chunks (src/lib/logs.ts).
+# chunks (src/lib/logs.ts). A bigger log is 'too big', not a failure: no
+# retry can upload it, so it's reported, not retried every run. (The limit
+# stays because the parser needs roughly 7-10x a log's size in memory.)
 CHECK_BATCH = 1000
 MAX_BYTES = 400 * 1024 * 1024
 CHUNK_BYTES = 6 * 1024 * 1024
@@ -89,7 +91,7 @@ CARD_MOUNTS = {
     "linux": ["media/*/*", "run/media/*/*", "media/*"],
 }
 
-OUTCOMES = ("uploaded", "already there", "unmatched", "too new", "failed", "empty")
+OUTCOMES = ("uploaded", "already there", "unmatched", "too new", "failed", "empty", "too big")
 
 
 class ConfigError(Exception):
@@ -798,7 +800,8 @@ class Run:
             self.settle(lf, "empty", "0 bytes")
             return False
         if st.st_size > MAX_BYTES:
-            self.settle(lf, "failed", f"{human_size(st.st_size)} is over the app's 400 MB limit")
+            self.settle(lf, "too big", f"{human_size(st.st_size)} is over the app's 400 MB limit, so it "
+                                       "can't go on the app as it is")
             return False
         return True
 
@@ -977,6 +980,8 @@ class Run:
                   f"{c['too new']} too new", f"{c['failed']} failed"]
         if c["empty"]:
             parts.append(f"{c['empty']} empty")
+        if c["too big"]:
+            parts.append(f"{c['too big']} too big")
         obj = {"summary": {k.replace(" ", "_"): v for k, v in c.items()}, "dry_run": self.args.dry_run,
                "exit": code}
         if self.args.dry_run:
@@ -1007,7 +1012,7 @@ def notify(run, log_path):
     """A notification when the run did something someone should know about:
     uploaded, failed, or left logs nobody can place."""
     c = run.counts
-    if sys.platform != "darwin" or not (c["uploaded"] or c["failed"] or c["unmatched"]):
+    if sys.platform != "darwin" or not (c["uploaded"] or c["failed"] or c["unmatched"] or c["too big"]):
         return
     bits = []
     if c["uploaded"]:
@@ -1017,6 +1022,8 @@ def notify(run, log_path):
         if len(run.unmatched_ids) == 1:
             what += f" (flight controller {run.unmatched_ids[0]}: link it on its aircraft's page)"
         bits.append(what)
+    if c["too big"]:
+        bits.append(f"{c['too big']} over the 400 MB limit")
     if c["failed"]:
         bits.append(f"{c['failed']} failed" + (f", see {log_path}" if log_path else ""))
     try:
