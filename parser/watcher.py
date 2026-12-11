@@ -14,13 +14,20 @@ aircraft than its flight's, or filed under an aircraft linked to a different
 flight controller, still parses, with a warning in flight_logs.error. The
 parser never links a flight controller to an aircraft.
 
+v2.7: each log is parsed in a child process (arrow_parser/isolate.py): the
+image's compiled pymavlink indexer can kill the process on a damaged .bin,
+which used to restart the container and leave the log 'parsing' for good. Now
+a crash or a hang fails that one log with a message. Logs left 'parsing' by a
+restart (a deploy mid-parse) go back in the queue after ORPHAN_MINUTES.
+
 Also LISTENs on channel 'flight_log_uploaded' (the pg_notify emitted by
 migration 20260810210200_helpers.sql when a row enters status='uploaded')
 to wake instantly; plain polling works without it.
 
 Env: DATABASE_URL, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
      STORAGE_BUCKET, SANITIZED_BUCKET, POLL_INTERVAL_S (default 5),
-     ONESHOT=1 (drain+exit).
+     ONESHOT=1 (drain+exit), PARSE_TIMEOUT_S (default 1500),
+     ORPHAN_MINUTES (default 30; kept above the parse timeout).
 """
 
 from __future__ import annotations
@@ -35,8 +42,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from arrow_parser import db  # noqa: E402
-from arrow_parser.pipeline import process_file  # noqa: E402
+from arrow_parser import db, isolate  # noqa: E402
 from arrow_parser.storage import ObjectMissingError, Storage  # noqa: E402
 
 log = logging.getLogger("watcher")
@@ -63,7 +69,33 @@ def error_message(e: Exception) -> str:
     if isinstance(e, ObjectMissingError):
         return ("upload didn't finish: the raw .bin is not in storage "
                 f"({e}). Re-attach the same .bin to resume.")
+    if isinstance(e, (isolate.ParseError, isolate.ParseCrashed)):
+        # ParseError already reads 'Type: message', as before v2.7;
+        # ParseCrashed says what happened in words.
+        return str(e)
     return f"{type(e).__name__}: {e}"
+
+
+def orphan_minutes() -> int:
+    """How long a log may sit in 'parsing' before it counts as orphaned.
+    Always above the parse timeout, so a parse that's still running (or was
+    stopped and marked 'error') is never re-queued under it."""
+    minutes = int(os.environ.get("ORPHAN_MINUTES", "30"))
+    floor = isolate.DEFAULT_TIMEOUT_S // 60 + 5
+    return max(minutes, floor)
+
+
+def requeue_orphans(conn) -> None:
+    """Best effort: put logs a restart left in 'parsing' back in the queue."""
+    try:
+        ids = db.requeue_orphans(conn, orphan_minutes())
+    except Exception as e:  # noqa: BLE001 - never stop the watcher over this
+        conn.rollback()
+        log.warning("orphan sweep failed: %s", e)
+        return
+    if ids:
+        log.warning("re-queued %d log(s) left in 'parsing': %s",
+                    len(ids), ", ".join(str(i) for i in ids))
 
 
 def cells_for_log(conn, rec: dict) -> int | None:
@@ -110,7 +142,8 @@ def process_one(conn, storage: Storage, rec: dict) -> None:
         storage.download(object_path, raw_path)
 
         cells = cells_for_log(conn, rec)
-        result = process_file(raw_path, out_dir=tmp, cells=cells, verify=True)
+        result = isolate.process_file_isolated(raw_path, out_dir=tmp,
+                                               cells=cells, verify=True)
 
         ver = result["verification"]
         if ver and not ver["ok"]:
@@ -143,7 +176,12 @@ def main() -> int:
 
     log.info("watcher up (poll=%ss oneshot=%s bucket=%s)",
              poll_s, oneshot, storage.bucket)
+    requeue_orphans(conn)
+    next_sweep = time.monotonic() + 600
     while True:
+        if time.monotonic() >= next_sweep:
+            requeue_orphans(conn)
+            next_sweep = time.monotonic() + 600
         try:
             rec = db.claim_next_uploaded(conn)
         except Exception as e:
@@ -171,8 +209,9 @@ def main() -> int:
         try:
             process_one(conn, storage, rec)
         except Exception as e:  # noqa: BLE001 - worker boundary
-            log.error("log %s failed: %s\n%s", rec.get("id"), e,
-                      traceback.format_exc())
+            log.error("log %s failed: %s\n%s%s", rec.get("id"), e,
+                      traceback.format_exc(),
+                      getattr(e, "child_traceback", "") or "")
             try:
                 db.mark_error(conn, rec["id"], error_message(e))
             except Exception as e2:  # noqa: BLE001
