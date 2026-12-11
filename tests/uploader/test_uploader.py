@@ -268,9 +268,10 @@ class TestState(unittest.TestCase):
             f.write("{not json")
         s = fu.State(self.path, self.out)
         self.assertEqual(s.files, {})
-        s.remember("/x.bin", size=1)
+        x = os.path.abspath(os.path.join(self.tmp, "x.bin"))  # the state keys files by absolute path
+        s.remember(x, size=1)
         s.save()
-        self.assertIn("/x.bin", fu.State(self.path, self.out).files)
+        self.assertIn(x, fu.State(self.path, self.out).files)
 
     def test_keeps_the_newest(self):
         s = fu.State(self.path, self.out)

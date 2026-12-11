@@ -6,9 +6,10 @@
 # the Windows ones skip elsewhere. The end to end needs the dev stack and runs
 # locally: tests/uploader/run.sh.
 #
-# macOS with 3.9 is the system /usr/bin/python3 (3.9.6, from the Command Line
-# Tools), the one a Mac card reader runs it with; everything else comes from
-# actions/setup-python.
+# Where each Python comes from: macOS with 3.9 is the system /usr/bin/python3
+# (3.9.6, from the Command Line Tools), the one a Mac card reader runs it
+# with; Ubuntu with 3.9 is a standalone build from uv, since setup-python has
+# none for ubuntu-latest (26.04); everything else is actions/setup-python.
 name: tools
 
 on:
@@ -36,15 +37,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
-        if: ${{ !(runner.os == 'macOS' && matrix.python == '3.9') }}
+        if: ${{ !(matrix.python == '3.9' && (runner.os == 'macOS' || runner.os == 'Linux')) }}
         with:
           python-version: ${{ matrix.python }}
+
+      - uses: astral-sh/setup-uv@v6
+        if: ${{ matrix.python == '3.9' && runner.os == 'Linux' }}
 
       - name: Which python
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == macOS && "${{ matrix.python }}" == 3.9 ]]; then
             py=/usr/bin/python3
+          elif [[ "$RUNNER_OS" == Linux && "${{ matrix.python }}" == 3.9 ]]; then
+            uv python install 3.9
+            py="$(uv python find 3.9)"
           else
             py=python
           fi
