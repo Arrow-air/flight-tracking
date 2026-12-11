@@ -21,7 +21,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
-from .fc import aircraft_label, mismatch_warning
+from .fc import aircraft_label, mismatch_warning, other_fc_warning
 
 DEFAULT_DB_URL = "postgresql://postgres:postgres@127.0.0.1:54322/postgres"
 
@@ -142,9 +142,12 @@ def build_summary_row(log_id: Any, s: dict[str, Any]) -> dict[str, Any]:
 
 def fc_mismatch(conn: psycopg.Connection, flight_id: Any,
                 fc_uid: str | None) -> str | None:
-    """The warning for a log whose flight controller is linked to another
-    aircraft than its flight's, else None. Read-only: the parser never sets
-    aircraft.fc_uid. None too before migration 20261211120000."""
+    """The warning for a log filed under the wrong aircraft, else None:
+    its flight controller is linked to another aircraft than its flight's,
+    or its flight's aircraft is linked to a different flight controller (a
+    swapped or borrowed controller, or the wrong aircraft picked). Read-only:
+    the parser never sets aircraft.fc_uid. None too before migration
+    20261211120000."""
     if not fc_uid or flight_id is None:
         return None
     if "fc_uid" not in table_columns(conn, "aircraft"):
@@ -156,9 +159,17 @@ def fc_mismatch(conn: psycopg.Connection, flight_id: Any,
             "(SELECT f.aircraft_id FROM flights f WHERE f.id = %s)",
             (fc_uid, flight_id))
         row = cur.fetchone()
+        if row is not None:
+            return mismatch_warning(fc_uid, aircraft_label(row[0], row[1]))
+        cur.execute(
+            "SELECT a.serial, a.name, a.fc_uid FROM flights f "
+            "JOIN aircraft a ON a.id = f.aircraft_id "
+            "WHERE f.id = %s AND a.fc_uid IS NOT NULL AND a.fc_uid <> %s",
+            (flight_id, fc_uid))
+        row = cur.fetchone()
     if row is None:
         return None
-    return mismatch_warning(fc_uid, aircraft_label(row[0], row[1]))
+    return other_fc_warning(fc_uid, aircraft_label(row[0], row[1]), row[2])
 
 
 def write_results(conn: psycopg.Connection, log_id: Any,

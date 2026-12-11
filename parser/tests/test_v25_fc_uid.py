@@ -276,8 +276,21 @@ def test_fc_mismatch_names_the_other_aircraft():
 
 
 def test_fc_mismatch_none_when_linked_here_or_nowhere():
-    conn = FakeConn({"aircraft": {"fc_uid": "text"}}, answers=[[]])
+    conn = FakeConn({"aircraft": {"fc_uid": "text"}}, answers=[[], []])
     assert db.fc_mismatch(conn, "flight-1", FIXTURE_UID) is None
+    # second lookup: the flight's own aircraft, only when linked to another ID
+    sql, params = conn.executed[1]
+    assert "a.fc_uid <> %s" in sql and params == ("flight-1", FIXTURE_UID)
+
+
+def test_fc_mismatch_flags_aircraft_linked_to_another_controller():
+    other = "00470043 33335105 33313737"
+    conn = FakeConn({"aircraft": {"fc_uid": "text"}},
+                    answers=[[], [("Q-0001", "Quiver 1", other)]])
+    msg = db.fc_mismatch(conn, "flight-1", FIXTURE_UID)
+    assert msg == fc.other_fc_warning(FIXTURE_UID, "Quiver 1 (Q-0001)", other)
+    assert msg == (f"This log came from flight controller {FIXTURE_UID}, but "
+                   f"Quiver 1 (Q-0001) is linked to flight controller {other}.")
 
 
 def test_fc_mismatch_skips_lookup_without_uid_or_column():

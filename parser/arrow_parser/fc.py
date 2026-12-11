@@ -59,3 +59,10 @@ def mismatch_warning(fc_uid: str, aircraft: str) -> str:
     log status page show it as a warning."""
     return (f"This log came from flight controller {fc_uid}, "
             f"which is linked to {aircraft}.")
+
+
+def other_fc_warning(fc_uid: str, aircraft: str, linked_uid: str) -> str:
+    """Same place, for a log from a flight controller no aircraft is linked
+    to, filed under an aircraft linked to a different one."""
+    return (f"This log came from flight controller {fc_uid}, but {aircraft} "
+            f"is linked to flight controller {linked_uid}.")

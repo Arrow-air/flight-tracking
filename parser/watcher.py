@@ -10,8 +10,9 @@ Contract (RUN-CONTEXT "Parser" / V2-PLAN "Parser service"):
 
 v2.5: also writes the log's flight controller (flight_logs.fc_uid/fc_board,
 from its board line). A log whose flight controller is linked to another
-aircraft than its flight's still parses, with a warning in flight_logs.error.
-The parser never links a flight controller to an aircraft.
+aircraft than its flight's, or filed under an aircraft linked to a different
+flight controller, still parses, with a warning in flight_logs.error. The
+parser never links a flight controller to an aircraft.
 
 Also LISTENs on channel 'flight_log_uploaded' (the pg_notify emitted by
 migration 20260810210200_helpers.sql when a row enters status='uploaded')
