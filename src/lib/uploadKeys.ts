@@ -1,11 +1,14 @@
 /**
- * Upload keys (v2.6, supabase/migrations/20261211130000_v26_upload_keys.sql):
- * what a card reader or a companion computer uploads logs with, made and
- * revoked on the profile page, all of them listed for admins.
+ * Keys (v2.6 upload keys, supabase/migrations/20261211130000_v26_upload_keys.sql;
+ * v2.9 scopes, 20261211150000_v29_download_keys.sql): what a card reader, a
+ * companion computer, a script or an agent uploads or downloads logs with,
+ * made and revoked on the profile page, all of them listed for admins.
  *
  * A key never signs in. It works only through the key_* database functions,
- * each one upload step done as its owner, and the storage tokens those hand
- * out are good for one file. This page only makes, lists and revokes keys:
+ * each one step done as its owner, and the storage tokens those hand out are
+ * good for one file. Its scopes say which functions take it: upload (add
+ * logs) and/or download (list and pull logs). This page only makes, lists and
+ * revokes keys:
  *  - create_upload_key returns the key once; the database keeps its sha256.
  *  - Listing names its columns: secret_hash isn't readable by any signed-in
  *    role, so select('*') on upload_keys is refused.
@@ -14,12 +17,16 @@
 import { friendlyDbError, selectRows } from './db';
 import { supabase } from './supabase';
 
+/** What a key may do. Keys from before v2.9 are ['upload']. */
+export type KeyScope = 'upload' | 'download';
+
 export interface UploadKey {
   id: string;
   user_id: string;
   name: string;
   /** The key's first 12 characters, to tell keys apart. */
   prefix: string;
+  scopes: KeyScope[];
   created_at: string;
   last_used_at: string | null;
   /** null: never expires */
@@ -35,13 +42,36 @@ export interface NewUploadKey {
   key: string;
   name: string;
   prefix: string;
+  scopes: KeyScope[];
   created_at: string;
   expires_at: string | null;
 }
 
 /** Every column but secret_hash. */
 export const KEY_COLUMNS =
-  'id, user_id, name, prefix, created_at, last_used_at, expires_at, revoked_at';
+  'id, user_id, name, prefix, scopes, created_at, last_used_at, expires_at, revoked_at';
+
+/** The how-to for pilots (docs/keys.md); docs/agents.md for scripts and agents. */
+export const KEYS_GUIDE_URL = 'https://github.com/Arrow-air/flight-tracking/blob/main/docs/keys.md';
+
+export const SCOPE_LABELS: Record<KeyScope, string> = {
+  upload: 'Upload logs',
+  download: 'Download logs',
+};
+
+/** The scopes ticked, upload first (pure). */
+export function scopesFrom(choice: { upload: boolean; download: boolean }): KeyScope[] {
+  const out: KeyScope[] = [];
+  if (choice.upload) out.push('upload');
+  if (choice.download) out.push('download');
+  return out;
+}
+
+/** 'upload', 'download' or 'upload, download'; a key without scopes (a
+ *  database from before v2.9) uploads (pure). */
+export function scopeText(scopes: readonly KeyScope[] | null | undefined): string {
+  return (scopes?.length ? scopes : ['upload']).join(', ');
+}
 
 /** The database refuses a 21st active key. */
 export const MAX_ACTIVE_KEYS = 20;
@@ -109,14 +139,22 @@ export function listAllKeys(): Promise<UploadKey[]> {
   );
 }
 
-export async function createUploadKey(name: string, expiry: KeyExpiry): Promise<NewUploadKey> {
+export async function createUploadKey(
+  name: string,
+  expiry: KeyExpiry,
+  scopes: KeyScope[] = ['upload'],
+): Promise<NewUploadKey> {
   const trimmed = name.trim();
   if (!trimmed || trimmed.length > KEY_NAME_MAX) {
     throw new Error(`Give the key a name of 1 to ${KEY_NAME_MAX} characters.`);
   }
+  if (!scopes.length) {
+    throw new Error('Tick Upload logs, Download logs or both.');
+  }
   const { data, error } = await supabase.rpc('create_upload_key', {
     p_name: trimmed,
     p_expires_at: expiresAtFor(expiry),
+    p_scopes: scopes,
   });
   if (error) throw friendlyDbError('create upload key', error);
   const made = data as NewUploadKey | null;

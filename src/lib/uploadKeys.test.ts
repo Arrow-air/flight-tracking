@@ -43,10 +43,13 @@ import {
   createUploadKey,
   expiresAtFor,
   KEY_COLUMNS,
+  KEYS_GUIDE_URL,
   keyStatus,
   listAllKeys,
   listMyKeys,
   revokeUploadKey,
+  scopesFrom,
+  scopeText,
 } from './uploadKeys';
 
 beforeEach(() => {
@@ -100,6 +103,10 @@ describe('listing never asks for the hash', () => {
     expect(KEY_COLUMNS).not.toMatch(/secret_hash|\*/);
   });
 
+  it('KEY_COLUMNS has the scopes', () => {
+    expect(KEY_COLUMNS.split(', ')).toContain('scopes');
+  });
+
   it('listMyKeys: own rows (admins would see everyone\'s), named columns', async () => {
     state.next = { data: [{ id: 'k1' }], error: null };
     expect(await listMyKeys('u1')).toEqual([{ id: 'k1' }]);
@@ -118,14 +125,30 @@ describe('listing never asks for the hash', () => {
 });
 
 describe('createUploadKey', () => {
-  it('trims the name and sends the expiry (null for never)', async () => {
+  it('trims the name and sends the expiry (null for never); upload by default', async () => {
     state.next = {
-      data: { id: 'k1', key: 'aft_x', name: 'Barn MacBook', prefix: 'aft_x', created_at: '', expires_at: null },
+      data: { id: 'k1', key: 'aft_x', name: 'Barn MacBook', prefix: 'aft_x', scopes: ['upload'], created_at: '', expires_at: null },
       error: null,
     };
     const made = await createUploadKey('  Barn MacBook ', 'never');
     expect(made.key).toBe('aft_x');
-    expect(state.calls.rpc).toEqual([['create_upload_key', { p_name: 'Barn MacBook', p_expires_at: null }]]);
+    expect(state.calls.rpc).toEqual([
+      ['create_upload_key', { p_name: 'Barn MacBook', p_expires_at: null, p_scopes: ['upload'] }],
+    ]);
+  });
+
+  it('sends the scopes ticked', async () => {
+    state.next = {
+      data: { id: 'k2', key: 'aft_y', name: 'Zeynep tuning', prefix: 'aft_y', scopes: ['download'], created_at: '', expires_at: null },
+      error: null,
+    };
+    await createUploadKey('Zeynep tuning', 'never', ['download']);
+    expect((state.calls.rpc[0][1] as { p_scopes: string[] }).p_scopes).toEqual(['download']);
+  });
+
+  it('refuses a key that may do nothing, without calling the database', async () => {
+    await expect(createUploadKey('nothing', '1y', [])).rejects.toThrow(/Upload logs, Download logs or both/);
+    expect(state.calls.rpc).toBeUndefined();
   });
 
   it('refuses an empty or long name without calling the database', async () => {
@@ -145,6 +168,26 @@ describe('createUploadKey', () => {
   it('an answer without a key is an error, never a silent success', async () => {
     state.next = { data: null, error: null };
     await expect(createUploadKey('x', '90d')).rejects.toThrow(/no key came back/);
+  });
+});
+
+describe('scopes', () => {
+  it('scopesFrom: upload first', () => {
+    expect(scopesFrom({ upload: true, download: false })).toEqual(['upload']);
+    expect(scopesFrom({ upload: true, download: true })).toEqual(['upload', 'download']);
+    expect(scopesFrom({ upload: false, download: true })).toEqual(['download']);
+    expect(scopesFrom({ upload: false, download: false })).toEqual([]);
+  });
+
+  it('scopeText: a key without scopes uploads', () => {
+    expect(scopeText(['upload', 'download'])).toBe('upload, download');
+    expect(scopeText(['download'])).toBe('download');
+    expect(scopeText(undefined)).toBe('upload');
+    expect(scopeText([])).toBe('upload');
+  });
+
+  it('the guide link is the pilots\' doc on main', () => {
+    expect(KEYS_GUIDE_URL).toBe('https://github.com/Arrow-air/flight-tracking/blob/main/docs/keys.md');
   });
 });
 

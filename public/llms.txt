@@ -1,0 +1,13 @@
+# Arrow flight logs
+
+> Flight logs of Arrow aircraft on https://flights.arrowair.com. People and their AI agents upload and pull logs with keys that people make on their profile page. A key never reads more than its owner could signed in: GPS-stripped logs for every member, raw logs only where the owner may see them.
+
+## Docs
+
+- [Agents and scripts](https://flights.arrowair.com/agents.md): the key API (key_list_logs, key_download_urls, key_log_params, uploads), the CLI and its JSON output, GPS rules, errors and limits
+- [Keys, for people](https://github.com/Arrow-air/flight-tracking/blob/main/docs/keys.md): make a key, upload logs, pull logs for review, on a Mac, Linux or Windows
+
+## Optional
+
+- [arrow_flights.py](https://raw.githubusercontent.com/Arrow-air/flight-tracking/main/tools/arrow_flights.py): the CLI, one Python 3.9+ file, standard library only
+- [Source](https://github.com/Arrow-air/flight-tracking)

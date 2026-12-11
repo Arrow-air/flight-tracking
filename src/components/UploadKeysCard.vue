@@ -1,10 +1,12 @@
 <script setup lang="ts">
 /**
- * Upload keys on /profile (v2.6): make a key for a card reader or companion
- * computer, see your keys, revoke one. The key is shown once, right after
- * it's made; the database only keeps its hash. What a key can do is decided
- * in the database (src/lib/uploadKeys.ts): upload logs as you to aircraft you
- * can write, and nothing else. It never signs in.
+ * Keys on /profile (v2.6 upload keys, v2.9 scopes): make a key for a card
+ * reader, a companion computer, a script or an agent, see your keys, revoke
+ * one. The key is shown once, right after it's made; the database only keeps
+ * its hash. What a key can do is decided in the database
+ * (src/lib/uploadKeys.ts): with Upload logs, add logs as you to aircraft you
+ * can write; with Download logs, read logs the way you can signed in. It
+ * never signs in. docs/keys.md (the link here) says how to use one.
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import AlertBanner from './AlertBanner.vue';
@@ -19,6 +21,7 @@ import { userId } from '../lib/auth';
 import { fmtDate, fmtDateTime } from '../lib/format';
 import {
   EXPIRY_OPTIONS,
+  KEYS_GUIDE_URL,
   KEY_NAME_MAX,
   MAX_ACTIVE_KEYS,
   activeKeyCount,
@@ -26,6 +29,8 @@ import {
   keyStatus,
   listMyKeys,
   revokeUploadKey,
+  scopeText,
+  scopesFrom,
   type KeyExpiry,
   type NewUploadKey,
   type UploadKey,
@@ -37,6 +42,9 @@ const error = ref('');
 
 const name = ref('');
 const expiry = ref<KeyExpiry>('1y');
+const canUpload = ref(true);
+const canDownload = ref(false);
+const scopes = computed(() => scopesFrom({ upload: canUpload.value, download: canDownload.value }));
 const creating = ref(false);
 /** The key just made: on screen until dismissed, never again. */
 const fresh = ref<NewUploadKey | null>(null);
@@ -72,7 +80,7 @@ async function create() {
   error.value = '';
   creating.value = true;
   try {
-    fresh.value = await createUploadKey(name.value, expiry.value);
+    fresh.value = await createUploadKey(name.value, expiry.value, scopes.value);
     copied.value = false;
     name.value = '';
     await load();
@@ -128,6 +136,7 @@ const rows = computed(() =>
     id: k.id,
     name: k.name,
     prefix: `${k.prefix}…`,
+    scopes: scopeText(k.scopes),
     created: fmtDate(k.created_at),
     lastUsed: k.last_used_at ? fmtDateTime(k.last_used_at) : 'never',
     expires: k.expires_at ? fmtDate(k.expires_at) : 'never',
@@ -141,19 +150,20 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
 </script>
 
 <template>
-  <AppCard title="Upload keys" class="keys">
+  <AppCard title="Keys" class="keys">
     <div class="keys__body">
       <p class="keys__intro">
-        For a card reader or companion computer that uploads logs as you. A key
-        can only add logs to aircraft you can write. It can't sign in or change
-        your account.
+        A key lets a card reader, a companion computer, a script or an AI agent
+        upload or download logs as you. It can't sign in or change your account.
+        <a :href="KEYS_GUIDE_URL" target="_blank" rel="noopener" data-test="keys-guide">How to use a key</a>
       </p>
 
       <AlertBanner v-if="error" kind="error" :message="error" />
 
       <div v-if="fresh" class="keys__fresh" data-test="new-key">
         <div class="keys__fresh-note">
-          <strong>{{ fresh.name }}</strong>: copy this key now. It won't be shown again.
+          <strong>{{ fresh.name }}</strong> ({{ scopeText(fresh.scopes) }}): copy this key now.
+          It won't be shown again.
         </div>
         <div class="keys__fresh-row">
           <code class="keys__secret" data-test="new-key-value">{{ fresh.key }}</code>
@@ -182,10 +192,27 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
           :disabled="creating || atLimit"
           data-test="key-expiry"
         />
+        <!-- placed on the second row on wide screens; before the button on phones -->
+        <div class="keys__scopes">
+          <AppInput
+            v-model="canUpload"
+            as="checkbox"
+            label="Upload logs"
+            :disabled="creating || atLimit"
+            data-test="key-scope-upload"
+          />
+          <AppInput
+            v-model="canDownload"
+            as="checkbox"
+            label="Download logs"
+            :disabled="creating || atLimit"
+            data-test="key-scope-download"
+          />
+        </div>
         <AppButton
           type="submit"
           size="sm"
-          :disabled="creating || atLimit || !name.trim() || name.trim().length > KEY_NAME_MAX"
+          :disabled="creating || atLimit || !scopes.length || !name.trim() || name.trim().length > KEY_NAME_MAX"
           data-test="create-key"
         >
           {{ creating ? 'Creating…' : 'Create key' }}
@@ -201,12 +228,13 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
         :columns="columns"
         :rows="rows"
         row-key="id"
-        empty-text="No upload keys yet."
+        empty-text="No keys yet."
         data-test="key-list"
       >
         <template #cell-name="{ row }">
           <span class="keys__name">{{ (row as any).name }}</span>
           <code class="keys__prefix">{{ (row as any).prefix }}</code>
+          <span class="keys__can" :data-test="`key-scopes-${(row as any).id}`">{{ (row as any).scopes }}</span>
         </template>
         <template #cell-status="{ row }">
           <AppBadge :variant="statusVariant[(row as any).status as 'active' | 'expired' | 'revoked']" square>
@@ -245,7 +273,7 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
     >
       <p>
         <strong>{{ revoking.name }}</strong> (<code>{{ revoking.prefix }}…</code>) stops
-        working at once. Whatever uses it can't upload until it gets a new key.
+        working at once. Whatever uses it can't upload or download until it gets a new key.
       </p>
     </ConfirmDialog>
   </AppCard>
@@ -314,10 +342,28 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
   gap: 0.75rem;
 }
 
+/* the two scope boxes, on their own row under name and expiry */
+.keys__scopes {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  gap: 1.5rem;
+}
+
 @media (max-width: 640px) {
   .keys__form {
     grid-template-columns: 1fr;
   }
+
+  .keys__scopes {
+    grid-row: auto;
+  }
+}
+
+.keys__can {
+  margin-left: 0.5rem;
+  font-size: 12px;
+  color: var(--docs-text-secondary, #3d5270);
 }
 
 .keys__muted {

@@ -1,15 +1,21 @@
-"""Unit tests for tools/flights_upload.py: the head walk and board line (the
-same cases as src/lib/binlog.test.ts, and the fixture logs), the state cache,
-card discovery on fake trees, the key file check, and whole runs against a
-fake API (tests/uploader/fake_api.py) for outcomes, exit codes, retries, and
-that the key and the storage tokens never show up in any output.
+"""Unit tests for uploading with tools/arrow_flights.py: the head walk and
+board line (the same cases as src/lib/binlog.test.ts, and the fixture logs),
+the state cache, card discovery on fake trees, the key file check, and whole
+runs against a fake API (tests/uploader/fake_api.py) for outcomes, exit codes,
+retries, and that the key and the storage tokens never show up in any output.
 
-Standard library only, like the uploader. Run with tests/uploader/run.sh, or
+The whole runs go through tools/flights_upload.py, the v2.8 name that's now a
+shim for `arrow_flights.py upload`: every line, exit code and message here is
+what v2.8 said. The functions are tested in arrow_flights.py itself.
+tests/uploader/test_pull.py has pull, list and the Windows parts.
+
+Standard library only, like the tool. Run with tests/uploader/run.sh, or
   python3 -I -B -m unittest discover -s tests/uploader -p 'test_*.py'
+Tests that need POSIX file modes, flock or symlinks skip themselves on
+Windows; the Windows ones skip elsewhere.
 """
 import base64
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import io
@@ -27,17 +33,48 @@ import time
 import unittest
 from unittest import mock
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # not Windows
+    msvcrt = None
+
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-SCRIPT = os.path.join(REPO, "tools", "flights_upload.py")
+SCRIPT = os.path.join(REPO, "tools", "flights_upload.py")  # the v2.8 name: a shim now
+TOOL = os.path.join(REPO, "tools", "arrow_flights.py")
 sys.path.insert(0, HERE)
 
 from fake_api import FakeApi, fake_jwt  # noqa: E402
 
-_spec = importlib.util.spec_from_file_location("flights_upload", SCRIPT)
+_spec = importlib.util.spec_from_file_location("arrow_flights", TOOL)
 fu = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fu)
+
+WINDOWS = os.name == "nt"
+posix_only = unittest.skipIf(WINDOWS, "POSIX file modes, flock or symlinks")
+windows_only = unittest.skipUnless(WINDOWS, "Windows only")
+
+
+def hold_lock(path):
+    """Take the lock a run takes (flock, or msvcrt on Windows); returns the fd."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    else:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    return fd
+
+
+def home_env(tmp):
+    """Environment for 'no key file anywhere': HOME, and on Windows APPDATA and LOCALAPPDATA."""
+    return {"HOME": tmp, "USERPROFILE": tmp, "APPDATA": os.path.join(tmp, "AppData", "Roaming"),
+            "LOCALAPPDATA": os.path.join(tmp, "AppData", "Local")}
 
 # ---------------------------------------------------------------------------
 # Synthetic DataFlash, as in binlog.test.ts: an FMT for GPS and MSG, then
@@ -213,6 +250,7 @@ class TestState(unittest.TestCase):
         self.out = fu.Output()
         self.path = os.path.join(self.tmp, "cache", "state.json")
 
+    @posix_only
     def test_round_trip_and_mode(self):
         s = fu.State(self.path, self.out)
         s.remember("/Volumes/NO NAME/APM/LOGS/00000001.BIN", size=10, mtime_ns=5, fingerprint="f", sha256="a" * 64)
@@ -257,7 +295,11 @@ class TestState(unittest.TestCase):
 
     def test_default_path_is_the_users_cache(self):
         p = fu.default_state_path()
-        if sys.platform == "darwin":
+        if WINDOWS:
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": r"C:\Users\pilot\AppData\Local"}):
+                self.assertEqual(fu.default_state_path(),
+                                 r"C:\Users\pilot\AppData\Local\arrow-flights\upload-state.json")
+        elif sys.platform == "darwin":
             self.assertTrue(p.startswith(os.path.expanduser("~/Library/Caches/arrow-flights/")))
         else:
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": "/tmp/xdg"}):
@@ -308,6 +350,7 @@ class TestFindLogs(unittest.TestCase):
         self.assertEqual(files, sorted(logs))
         self.assertEqual(problems, [])
 
+    @posix_only
     def test_each_file_once(self):
         a = self.touch("logs", "a.BIN")
         os.symlink(a, os.path.join(self.root, "link.BIN"))
@@ -320,7 +363,8 @@ class TestFindLogs(unittest.TestCase):
         with self.assertRaisesRegex(fu.ConfigError, "isn't a .bin log"):
             fu.gather([self.touch("notes.txt")], False)
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    @posix_only
+    @unittest.skipIf(getattr(os, "geteuid", lambda: -1)() == 0, "root reads everything")
     def test_unreadable_places_are_problems_not_silence(self):
         logs = os.path.dirname(self.touch("Volumes", "LOCKED", "APM", "LOGS", "00000001.BIN"))
         os.chmod(logs, 0)
@@ -354,38 +398,49 @@ class TestKeyFile(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         os.environ.pop("FLIGHTS_UPLOAD_KEY", None)
+        os.environ.pop("FLIGHTS_KEY", None)
 
+    @posix_only
     def test_600_and_400_are_fine(self):
         for mode in (0o600, 0o400):
             os.chmod(self.path, mode)
             self.assertEqual(fu.load_key(self.path), self.key)
 
+    @posix_only
     def test_open_to_others_is_refused_with_the_fix(self):
         for mode in (0o644, 0o640, 0o604, 0o660):
             os.chmod(self.path, mode)
-            with self.assertRaises(fu.ConfigError) as cm:
-                fu.load_key(self.path)
-            self.assertIn(f"chmod 600 '{self.path}'", str(cm.exception))
-            self.assertIn(f"{mode:04o}", str(cm.exception))
-            self.assertNotIn(self.key, str(cm.exception))
+            for compat in (True, False):
+                with self.assertRaises(fu.ConfigError) as cm:
+                    fu.load_key(self.path, compat=compat)
+                self.assertIn(f"chmod 600 '{self.path}'", str(cm.exception))
+                self.assertIn(f"{mode:04o}", str(cm.exception))
+                self.assertNotIn(self.key, str(cm.exception))
 
     def test_missing_and_malformed(self):
         with self.assertRaisesRegex(fu.ConfigError, "no upload key at .*profile page"):
+            fu.load_key(os.path.join(self.tmp, "none"), compat=True)  # flights_upload.py's words
+        with self.assertRaisesRegex(fu.ConfigError, "no key at .*profile page.*FLIGHTS_KEY"):
             fu.load_key(os.path.join(self.tmp, "none"))
         bad = self.key[:-1] + "!"
         with open(self.path, "w") as f:
             f.write(bad)
-        os.chmod(self.path, 0o600)
+        if not WINDOWS:
+            os.chmod(self.path, 0o600)
         with self.assertRaises(fu.ConfigError) as cm:
             fu.load_key(self.path)
         self.assertNotIn(bad, str(cm.exception))
 
     def test_env_and_precedence(self):
-        os.chmod(self.path, 0o600)
-        other = new_key()
+        if not WINDOWS:
+            os.chmod(self.path, 0o600)
+        other, third = new_key(), new_key()
         os.environ["FLIGHTS_UPLOAD_KEY"] = other + "\n"
         self.assertEqual(fu.load_key(None), other)
         self.assertEqual(fu.load_key(self.path), self.key)  # --key-file wins
+        os.environ["FLIGHTS_KEY"] = third
+        self.assertEqual(fu.load_key(None), third)  # the new name first
+        self.assertEqual(fu.load_key(None, compat=True), other)  # flights_upload.py: only its own
 
     def test_server_config(self):
         args = lambda **kw: mock.Mock(**dict({"api_url": None, "anon_key": None}, **kw))  # noqa: E731
@@ -430,7 +485,8 @@ class CliCase(unittest.TestCase):
         self.key_file = os.path.join(self.tmp, "key")
         with open(self.key_file, "w") as f:
             f.write(self.key + "\n")
-        os.chmod(self.key_file, 0o600)
+        if not WINDOWS:
+            os.chmod(self.key_file, 0o600)
         self.state = os.path.join(self.tmp, "state", "upload-state.json")
         self.logs = os.path.join(self.tmp, "logs")
         os.makedirs(self.logs)
@@ -448,7 +504,8 @@ class CliCase(unittest.TestCase):
             cmd += ["--key-file", self.key_file]
         if args[:1] != ("whoami",):
             cmd += ["--state", self.state]
-        p = subprocess.run(cmd + list(args), capture_output=True, text=True, env=env or self.env(), timeout=120)
+        p = subprocess.run(cmd + list(args), capture_output=True, text=True, encoding="utf-8",
+                           env=env or self.env(), timeout=120)
         self.assert_no_secrets(p.stdout + p.stderr)
         return p
 
@@ -579,8 +636,8 @@ class TestCli(CliCase):
         self.log("00000006.BIN", uid=UID9)
         p = self.cli(self.logs, "--aircraft", "Q-0002")
         self.assertEqual(p.returncode, 0)
-        self.assertIn(f"unmatched      {self.logs}/00000006.BIN  flight controller {UID9} is linked to Q-0009",
-                      self.lines(p)[0])
+        self.assertIn(f"unmatched      {os.path.join(self.logs, '00000006.BIN')}  flight controller {UID9} is "
+                      "linked to Q-0009", self.lines(p)[0])
 
     def test_no_board_line(self):
         self.log("00000007.BIN", uid=None)
@@ -684,14 +741,15 @@ class TestCli(CliCase):
 
     def test_exit_2_for_key_and_config_problems(self):
         self.log("00000020.BIN")
-        os.chmod(self.key_file, 0o644)
-        p = self.cli(self.logs)
-        self.assertEqual(p.returncode, 2)
-        self.assertIn("chmod 600", p.stderr)
-        self.assertEqual(self.api.requests, [])
-        os.chmod(self.key_file, 0o600)
+        if not WINDOWS:  # no mode bits to check there
+            os.chmod(self.key_file, 0o644)
+            p = self.cli(self.logs)
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("chmod 600", p.stderr)
+            self.assertEqual(self.api.requests, [])
+            os.chmod(self.key_file, 0o600)
 
-        p = self.cli(self.logs, key_file=False, env=self.env(HOME=self.tmp))
+        p = self.cli(self.logs, key_file=False, env=self.env(**home_env(self.tmp)))
         self.assertEqual((p.returncode, "no upload key at" in p.stderr), (2, True))
 
         p = self.cli(self.logs, "--aircraft", "Q-9999")
@@ -713,16 +771,14 @@ class TestCli(CliCase):
 
     def test_key_from_the_environment(self):
         self.log("00000021.BIN")
-        env = self.env(FLIGHTS_UPLOAD_KEY=self.key, HOME=self.tmp)
+        env = self.env(FLIGHTS_UPLOAD_KEY=self.key, **home_env(self.tmp))
         p = self.cli(self.logs, key_file=False, env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("uploaded", p.stdout)
 
     def test_a_second_run_leaves_it_to_the_first(self):
         self.log("00000022.BIN")
-        os.makedirs(os.path.dirname(self.state), exist_ok=True)
-        fd = os.open(self.state + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fd = hold_lock(self.state + ".lock")
         try:
             p = self.cli(self.logs)
         finally:
@@ -784,6 +840,17 @@ class TestCli(CliCase):
         p = self.cli("--cards", env=self.env(FLIGHTS_CARDS_ROOT=os.path.join(self.tmp, "empty")))
         self.assertEqual((p.returncode, self.lines(p)), (0, ["0 uploaded, 0 already there, 0 unmatched, 0 too new, 0 failed"]))
         self.assertEqual(len(self.api.requests), before)
+
+    @windows_only
+    def test_cards_on_windows(self):
+        # FLIGHTS_CARDS_ROOT's folders stand for drive letters there
+        card = os.path.join(self.tmp, "root", "E", "APM", "LOGS")
+        make_log(os.path.join(card, "00000025.BIN"))
+        os.makedirs(os.path.join(self.tmp, "root", "F", "DCIM"))
+        p = self.cli("--cards", env=self.env(FLIGHTS_CARDS_ROOT=os.path.join(self.tmp, "root")))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.lines(p)[-1], "1 uploaded, 0 already there, 0 unmatched, 0 too new, 0 failed")
+        self.assertIn(os.path.join(card, "00000025.BIN"), self.lines(p)[0])
 
     def test_never_writes_to_the_source(self):
         files = [self.log(f"000000{n}.BIN") for n in (26, 27)]

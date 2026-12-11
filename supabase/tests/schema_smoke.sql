@@ -10,8 +10,8 @@
 \set operator '33333333-3333-3333-3333-333333333333'
 
 -- ---------------------------------------------------------------------------
-\echo '--- 0. structure: 23 tables (22 + v2.6 upload_keys), seed rows'
-select case when count(*) = 23 then '[PASS] 23 public tables' else '[FAIL] table count = ' || count(*) end
+\echo '--- 0. structure: 24 tables (22 + v2.6 upload_keys + v2.9 key_download_grants), seed rows'
+select case when count(*) = 24 then '[PASS] 24 public tables' else '[FAIL] table count = ' || count(*) end
   from pg_tables where schemaname = 'public';
 select case when count(*) = 4 then '[PASS] 4 aircraft_types' else '[FAIL] aircraft_types = ' || count(*) end
   from public.aircraft_types;

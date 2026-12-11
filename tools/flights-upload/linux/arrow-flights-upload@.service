@@ -17,7 +17,7 @@ User=%i
 Environment=FLIGHTS_MIN_AGE=120 FLIGHTS_ARGS=
 EnvironmentFile=/etc/arrow-flights/upload.env
 # The key is the user's ~/.config/arrow-flights/key (mode 600).
-ExecStart=/usr/bin/python3 -I /usr/local/lib/arrow-flights/flights_upload.py --min-age ${FLIGHTS_MIN_AGE} --state /var/cache/arrow-flights/%i/upload-state.json $FLIGHTS_ARGS ${FLIGHTS_LOG_DIR}
+ExecStart=/usr/bin/python3 -I /usr/local/lib/arrow-flights/arrow_flights.py upload --min-age ${FLIGHTS_MIN_AGE} --state /var/cache/arrow-flights/%i/upload-state.json $FLIGHTS_ARGS ${FLIGHTS_LOG_DIR}
 CacheDirectory=arrow-flights/%i
 # It reads the logs and the key, writes only its state and talks HTTPS: let
 # the system hold it to that, and keep it out of the flight stack's way.

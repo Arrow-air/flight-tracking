@@ -14,7 +14,8 @@
  * shows profile name + user id.
  *
  * v2.6: everyone's upload keys, with Revoke (revoke_upload_key lets admins
- * revoke any key; the list never includes the key hash).
+ * revoke any key; the list never includes the key hash). v2.9: what each
+ * may do (upload, download).
  */
 import { computed, onMounted, ref } from 'vue';
 import AlertBanner from '../components/AlertBanner.vue';
@@ -44,7 +45,7 @@ import {
 import { isAdmin, refreshProfile, userId } from '../lib/auth';
 import type { Profile, Role } from '../lib/db';
 import { fmtDateTime } from '../lib/format';
-import { keyStatus, listAllKeys, revokeUploadKey, type UploadKey } from '../lib/uploadKeys';
+import { keyStatus, listAllKeys, revokeUploadKey, scopeText, type UploadKey } from '../lib/uploadKeys';
 
 const users = ref<Profile[]>([]);
 const aircraft = ref<AircraftOption[]>([]);
@@ -149,6 +150,7 @@ const keyColumns: TableColumn[] = [
   { key: 'owner', label: 'Owner' },
   { key: 'name', label: 'Key name' },
   { key: 'prefix', label: 'Key', width: '130px', mono: true },
+  { key: 'scopes', label: 'Can', width: '150px' },
   { key: 'lastUsed', label: 'Last used', width: '170px' },
   { key: 'status', label: 'Status', width: '110px' },
   { key: 'actions', label: '', width: '90px', align: 'right' },
@@ -160,6 +162,7 @@ const keyRows = computed(() =>
     owner: k.user_profiles?.name ?? `${k.user_id.slice(0, 8)}…`,
     name: k.name,
     prefix: `${k.prefix}…`,
+    scopes: scopeText(k.scopes),
     lastUsed: k.last_used_at ? fmtDateTime(k.last_used_at) : 'never',
     status: keyStatus(k),
     _key: k,
@@ -403,17 +406,19 @@ const roleHint: Record<Role, string> = {
         </template>
       </AppTable>
 
-      <h2 class="admin-section">Upload keys</h2>
+      <h2 class="admin-section">Keys</h2>
       <p class="admin-section__hint">
-        Keys people made for their card readers and companion computers. A key
-        only uploads logs as its owner; revoking it stops it at once.
+        Keys people made for card readers, companion computers, scripts and
+        agents. A key uploads or downloads logs as its owner, no more than the
+        owner could signed in; revoking it stops it at once. Each download link
+        a key gets is recorded in key_download_grants.
       </p>
       <AppTable
         v-if="!loading"
         :columns="keyColumns"
         :rows="keyRows"
         row-key="id"
-        empty-text="No upload keys."
+        empty-text="No keys."
         data-test="admin-keys"
       >
         <template #cell-status="{ row }">

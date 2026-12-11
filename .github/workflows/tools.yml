@@ -1,0 +1,56 @@
+# The CLI's unit tests (tools/arrow_flights.py and the flights_upload.py shim,
+# tests/uploader/test_*.py, against the fake API) on Ubuntu, macOS and
+# Windows, with the oldest Python the tool supports and a current one. This is
+# the only place the Windows code runs (key file in %APPDATA%, card drives,
+# msvcrt locks, UTF-8 output); tests that need POSIX skip themselves there and
+# the Windows ones skip elsewhere. The end to end needs the dev stack and runs
+# locally: tests/uploader/run.sh.
+#
+# macOS with 3.9 is the system /usr/bin/python3 (3.9.6, from the Command Line
+# Tools), the one a Mac card reader runs it with; everything else comes from
+# actions/setup-python.
+name: tools
+
+on:
+  pull_request:
+    paths: ["tools/**", "tests/uploader/**", ".github/workflows/tools.yml"]
+  push:
+    branches: [main]
+    paths: ["tools/**", "tests/uploader/**", ".github/workflows/tools.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        if: ${{ !(runner.os == 'macOS' && matrix.python == '3.9') }}
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Which python
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS && "${{ matrix.python }}" == 3.9 ]]; then
+            py=/usr/bin/python3
+          else
+            py=python
+          fi
+          "$py" -c 'import sys; v = sys.version_info; print(sys.executable, sys.version); sys.exit(v[:2] != tuple(map(int, "${{ matrix.python }}".split("."))))'
+          echo "PY=$py" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        shell: bash
+        run: '"$PY" -I -B -m unittest discover -s tests/uploader -p "test_*.py" -v'
