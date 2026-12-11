@@ -237,6 +237,26 @@ def write_results(conn: psycopg.Connection, log_id: Any,
         raise
 
 
+def requeue_orphans(conn: psycopg.Connection, minutes: int) -> list[Any]:
+    """Put logs left in 'parsing' longer than `minutes` back to 'uploaded'
+    (the status change re-notifies the watcher); returns their ids.
+
+    A log only stays 'parsing' that long when the watcher that claimed it
+    died mid-parse (a deploy, a restart): a live parse is stopped and marked
+    'error' at the parse timeout, which the caller keeps below `minutes`.
+    flight_logs.updated_at moves on every update (set_updated_at trigger), so
+    it's the time of the claim."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE flight_logs SET status='uploaded' "
+            "WHERE status='parsing' "
+            "AND updated_at < now() - make_interval(mins => %s) "
+            "RETURNING id", (int(minutes),))
+        ids = [r[0] for r in cur.fetchall()]
+    conn.commit()
+    return ids
+
+
 def mark_error(conn: psycopg.Connection, log_id: Any, message: str) -> None:
     try:
         fl_cols = table_columns(conn, "flight_logs")
