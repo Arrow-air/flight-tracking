@@ -83,6 +83,25 @@ class Storage:
                 for chunk in r.iter_content(1 << 20):
                     f.write(chunk)
 
+    def download_head(self, object_path: str, max_bytes: int,
+                      bucket: str | None = None) -> bytes:
+        """The first `max_bytes` of an object, asked for with an HTTP Range
+        header. Reading also stops at `max_bytes`, so a server that ignores
+        the Range (200 with the whole body) still costs no more than that."""
+        bucket = bucket or self.bucket
+        url = f"{self.base}/storage/v1/object/{bucket}/{object_path}"
+        headers = {**self._headers, "Range": f"bytes=0-{max_bytes - 1}"}
+        buf = bytearray()
+        with requests.get(url, headers=headers, stream=True,
+                          timeout=120) as r:
+            _raise_for_storage(r, f"read {bucket}/{object_path}",
+                               missing_means_object=True)
+            for chunk in r.iter_content(1 << 16):
+                buf += chunk
+                if len(buf) >= max_bytes:
+                    break
+        return bytes(buf[:max_bytes])
+
     def upload(self, object_path: str, src_path: str,
                bucket: str | None = None,
                content_type: str = "application/octet-stream") -> None:

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractLogInfo, extractLogStartTime } from './binlog';
+import { extractLogInfo, extractLogStartTime, parseBoardLine } from './binlog';
 
 /**
  * Synthetic ArduPilot DataFlash builder — just enough of the format to
@@ -136,5 +136,159 @@ describe('extractLogInfo (D1: coarse takeoff coords)', () => {
     const file = makeFile([fmtMsg(), gpsMsg({ gwk: GWK, gms: GMS, lat: 1, lng: 2 })]);
     const st = await extractLogStartTime(file);
     expect(st).toEqual({ time: new Date(EXPECTED_UNIX_S * 1000), source: 'gps' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v2.5: the board line (flight controller ID). MSG is 'QZ' TimeUS,Message.
+// ---------------------------------------------------------------------------
+const MSG_TYPE = 91;
+const MSG_LEN = 75; // 3 header + Q8 + Z64
+
+function msgFmt(): Uint8Array {
+  const out = new Uint8Array(89);
+  out.set([0xa3, 0x95, 0x80]);
+  out[3] = MSG_TYPE;
+  out[4] = MSG_LEN;
+  out.set(cstr('MSG', 4), 5);
+  out.set(cstr('QZ', 16), 9);
+  out.set(cstr('TimeUS,Message', 64), 25);
+  return out;
+}
+
+function msg(text: string): Uint8Array {
+  const out = new Uint8Array(MSG_LEN);
+  out.set([0xa3, 0x95, MSG_TYPE]);
+  new DataView(out.buffer).setBigUint64(3, 1_000_000n, true);
+  out.set(cstr(text, 64), 11);
+  return out;
+}
+
+const UID = '003D004A 33335101 31313837';
+
+describe('parseBoardLine', () => {
+  it('splits board name and ID, uppercasing the ID', () => {
+    expect(parseBoardLine('Pixhawk6C 003D004A 33335101 31313837')).toEqual({
+      fcBoard: 'Pixhawk6C',
+      fcUid: UID,
+    });
+    expect(parseBoardLine('Pixhawk6C-arrow 00470043 33335105 33313737')).toEqual({
+      fcBoard: 'Pixhawk6C-arrow',
+      fcUid: '00470043 33335105 33313737',
+    });
+    expect(parseBoardLine('CubeOrange 003d004a 3333510b 31313837')?.fcUid).toBe(
+      '003D004A 3333510B 31313837',
+    );
+  });
+
+  it.each([
+    '',
+    'ArduCopter V4.6.3 (92b0cd78)',
+    'ChibiOS: 88b84600',
+    'Pixhawk6C 003D004A 33335101',
+    'Pixhawk6C 003D004A 33335101 31313837 1234',
+    'Pixhawk6C 003D004A 33335101 3131383Z',
+    'Pixhawk6C 003D004A 33335101 313138370',
+    'Pixhawk6C  003D004A 33335101 31313837',
+    'Pixhawk6C 003D004A 33335101 31313837\n',
+    ' 003D004A 33335101 31313837',
+  ])('rejects %j', (text) => {
+    expect(parseBoardLine(text)).toBeNull();
+  });
+});
+
+describe('extractLogInfo (v2.5: flight controller ID)', () => {
+  it('reads the board line from the MSG messages at log start', async () => {
+    const file = makeFile([
+      msgFmt(),
+      msg('ArduCopter V4.6.3 (92b0cd78)'),
+      msg('ChibiOS: 88b84600'),
+      msg('Pixhawk6C 003D004A 33335101 31313837'),
+      msg('Param space used: 1829/5376'),
+    ]);
+    const info = await extractLogInfo(file);
+    expect(info.fcUid).toBe(UID);
+    expect(info.fcBoard).toBe('Pixhawk6C');
+    expect(info.source).toBe('mtime');
+  });
+
+  it('uses the first board line only', async () => {
+    const file = makeFile([
+      msgFmt(),
+      msg('Pixhawk6C-arrow 00470043 33335105 33313737'),
+      msg('Pixhawk6C 003D004A 33335101 31313837'),
+    ]);
+    const info = await extractLogInfo(file);
+    expect(info.fcUid).toBe('00470043 33335105 33313737');
+    expect(info.fcBoard).toBe('Pixhawk6C-arrow');
+  });
+
+  it('uppercases a lowercase ID', async () => {
+    const file = makeFile([msgFmt(), msg('Pixhawk6C 003d004a 33335101 31313837')]);
+    expect((await extractLogInfo(file)).fcUid).toBe(UID);
+  });
+
+  it('is null when the head has no board line', async () => {
+    const file = makeFile([
+      fmtMsg(),
+      msgFmt(),
+      msg('ArduCopter V4.6.3 (92b0cd78)'),
+      gpsMsg({ gwk: GWK, gms: GMS, lat: 37.123456, lng: -122.654321 }),
+    ]);
+    const info = await extractLogInfo(file);
+    expect(info.fcUid).toBeNull();
+    expect(info.fcBoard).toBeNull();
+    expect(info.lat).toBe(37.12); // the GPS part is unaffected
+  });
+
+  it('keeps walking past the GPS fix for a later board line', async () => {
+    const file = makeFile([
+      fmtMsg(),
+      msgFmt(),
+      gpsMsg({ gwk: GWK, gms: GMS, lat: 37.123456, lng: -122.654321 }),
+      msg('Pixhawk6C 003D004A 33335101 31313837'),
+    ]);
+    const info = await extractLogInfo(file);
+    expect(info.source).toBe('gps');
+    expect(info.time.getTime()).toBe(EXPECTED_UNIX_S * 1000);
+    expect(info.lat).toBe(37.12);
+    expect(info.fcUid).toBe(UID);
+  });
+
+  it('keeps walking past the board line for the GPS fix', async () => {
+    const file = makeFile([
+      fmtMsg(),
+      msgFmt(),
+      msg('Pixhawk6C 003D004A 33335101 31313837'),
+      gpsMsg({ gwk: GWK, gms: GMS, lat: 0, lng: 0 }),
+      gpsMsg({ gwk: GWK, gms: GMS + 5000, lat: 40.0, lng: -105.0 }),
+    ]);
+    const info = await extractLogInfo(file);
+    expect(info.fcUid).toBe(UID);
+    expect(info.lat).toBe(40);
+    expect(info.lon).toBe(-105);
+  });
+});
+
+// Real logs (fixtures/ is gitignored: these skip where it's absent). Every
+// fixture comes from one unit, Pixhawk6C 003D004A 33335101 31313837. node:fs
+// is imported by name so the app's typecheck needs no Node types.
+const FIXTURES = ['00000021.BIN', '00000009.BIN', '00000012.BIN'];
+const nodeFs = 'node:fs';
+const fs = (await import(/* @vite-ignore */ nodeFs)) as {
+  existsSync(p: URL): boolean;
+  readFileSync(p: URL): Uint8Array;
+};
+const fixtureUrl = (name: string) => new URL(`../../fixtures/nas-logs/${name}`, import.meta.url);
+const haveFixtures = FIXTURES.every((name) => fs.existsSync(fixtureUrl(name)));
+
+describe.skipIf(!haveFixtures)('extractLogInfo on fixture logs', () => {
+  it.each(FIXTURES)('%s carries Pixhawk6C 003D004A 33335101 31313837', async (name) => {
+    const bytes = fs.readFileSync(fixtureUrl(name));
+    const file = new File([new Uint8Array(bytes)], name, { lastModified: 1_700_000_000_000 });
+    const info = await extractLogInfo(file);
+    expect(info.fcUid).toBe(UID);
+    expect(info.fcBoard).toBe('Pixhawk6C');
+    expect(bytes.length).toBeGreaterThan(200_000);
   });
 });

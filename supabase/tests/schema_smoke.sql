@@ -172,6 +172,29 @@ select case when (select roles from public.user_profiles where id = :'operator')
   then '[PASS] operator cannot self-promote to admin (error above expected)' else '[FAIL] privilege escalation!' end;
 
 -- ---------------------------------------------------------------------------
+\echo '--- v2.5: flight controller ID (aircraft.fc_uid, flight_logs.fc_uid/fc_board)'
+select case when (select count(*) from information_schema.columns
+                   where table_schema = 'public'
+                     and (table_name, column_name) in (('aircraft','fc_uid'), ('flight_logs','fc_uid'),
+                                                       ('flight_logs','fc_board'))) = 3
+  then '[PASS] fc_uid / fc_board columns present' else '[FAIL] fc columns missing' end;
+begin;
+  set local role authenticated;
+  set local request.jwt.claims to '{"sub":"33333333-3333-3333-3333-333333333333","role":"authenticated"}';
+  update public.aircraft set fc_uid = '5A0E0000 00000000 00000001' where id = 'c0000000-0000-4000-8000-000000000001';
+  update public.aircraft set fc_uid = '5A0E0000 00000000 00000002' where id = 'c0000000-0000-4000-8000-000000000002';
+commit;
+select case when (select fc_uid from public.aircraft where id = 'c0000000-0000-4000-8000-000000000001') = '5A0E0000 00000000 00000001'
+             and (select fc_uid from public.aircraft where id = 'c0000000-0000-4000-8000-000000000002') is null
+  then '[PASS] operator links a flight controller to its own aircraft only'
+  else '[FAIL] fc_uid write scoping wrong' end;
+begin;
+  update public.aircraft set fc_uid = '5A0E0000 00000000 00000001' where id = 'c0000000-0000-4000-8000-000000000002';
+rollback;
+select case when (select count(*) from public.aircraft where fc_uid = '5A0E0000 00000000 00000001') = 1
+  then '[PASS] one aircraft per flight controller (error above expected)' else '[FAIL] fc_uid duplicated' end;
+
+-- ---------------------------------------------------------------------------
 \echo '--- cleanup smoke fixtures'
 delete from public.flight_log_series where log_id = 'e0000000-0000-4000-8000-000000000001';
 delete from public.flight_logs where id = 'e0000000-0000-4000-8000-000000000001';

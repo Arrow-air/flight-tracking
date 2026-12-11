@@ -39,6 +39,7 @@ import { fmtDate, fmtDateTime, fmtDuration, toDatetimeLocal, fromDatetimeLocal }
 import { flightDurationS, type LogWithSummary } from '../lib/flightMetrics';
 import { useRouter } from 'vue-router';
 import { countAircraftFlights, deleteAircraft } from '../lib/deletion';
+import { FC_UID_EXAMPLE, fcTakenMessage, normalizeFcUid } from '../lib/fc';
 
 const route = useRoute();
 const router = useRouter();
@@ -93,7 +94,10 @@ const editForm = ref({
   design_rev: '',
   notes: '',
   built_by: '',
+  fc_uid: '',
 });
+// v2.5: format and "already linked" problems show on the field itself
+const fcError = ref('');
 
 function startEdit() {
   if (!aircraft.value) return;
@@ -103,13 +107,34 @@ function startEdit() {
     design_rev: aircraft.value.design_rev ?? '',
     notes: aircraft.value.notes ?? '',
     built_by: aircraft.value.built_by ?? '',
+    fc_uid: aircraft.value.fc_uid ?? '',
   };
+  fcError.value = '';
   editing.value = true;
+}
+
+/** Which aircraft holds this flight controller ID (fleet-visible). */
+async function fcHolder(fcUid: string): Promise<Aircraft | null> {
+  const { data } = await supabase
+    .from('aircraft')
+    .select('id, serial, name')
+    .eq('fc_uid', fcUid)
+    .maybeSingle();
+  return (data as Aircraft | null) ?? null;
 }
 
 async function saveEdit() {
   if (!aircraft.value) return;
   error.value = '';
+  fcError.value = '';
+  // Same check as the database's: three 8-digit hex words. Any case and
+  // spacing (or the whole board line) is fine; it's stored uppercased.
+  const fcInput = editForm.value.fc_uid.trim();
+  const fcUid = fcInput ? normalizeFcUid(fcInput) : null;
+  if (fcInput && !fcUid) {
+    fcError.value = `Three groups of 8 hex digits, like ${FC_UID_EXAMPLE}.`;
+    return;
+  }
   try {
     const patch: Record<string, unknown> = {
       name: editForm.value.name.trim() || null,
@@ -117,6 +142,11 @@ async function saveEdit() {
       design_rev: editForm.value.design_rev.trim() || null,
       notes: editForm.value.notes.trim() || null,
     };
+    // Sent only when it changed, so saving other fields works on a database
+    // without the column (before migration 20261211120000).
+    if (fcUid !== (aircraft.value.fc_uid ?? null)) {
+      patch.fc_uid = fcUid;
+    }
     // P5: manufacturer is ADMIN-only editable — the control is only
     // rendered for admins, and the column is only sent for admins so a
     // non-admin registry save can never touch it. (RLS allows operators to
@@ -133,7 +163,12 @@ async function saveEdit() {
     editing.value = false;
     notice.value = 'Aircraft updated.';
   } catch (e) {
-    error.value = e instanceof Error ? e.message : String(e);
+    const taken = fcUid ? fcTakenMessage(e, await fcHolder(fcUid).catch(() => null)) : null;
+    if (taken) {
+      fcError.value = taken;
+    } else {
+      error.value = e instanceof Error ? e.message : String(e);
+    }
   }
 }
 
@@ -474,6 +509,11 @@ const kindVariant: Record<string, 'warning' | 'danger' | 'info'> = {
               <span v-if="!aircraft.built_by" class="muted"> (record creator)</span>
             </dd>
             <dt>Built</dt><dd>{{ fmtDate(aircraft.built_at) }}</dd>
+            <!-- full-width row: the three words stay on one line -->
+            <dt class="registry__wide">Flight controller ID</dt>
+            <dd class="mono registry__wide registry__fc" data-test="fc-uid">
+              {{ aircraft.fc_uid ?? '—' }}
+            </dd>
           </dl>
           <template #meta>
             <span class="mono-label">Registered {{ fmtDate(aircraft.created_at) }}</span>
@@ -533,6 +573,15 @@ const kindVariant: Record<string, 'warning' | 'danger' | 'info'> = {
           />
           <AppInput v-model="editForm.design_rev" label="Design rev" mono />
         </div>
+        <AppInput
+          v-model="editForm.fc_uid"
+          label="Flight controller ID"
+          mono
+          :placeholder="FC_UID_EXAMPLE"
+          :error="fcError"
+          hint="The three-word ID from the board line in any of its logs. Logs from that flight controller are filed here automatically."
+          data-test="edit-fc-uid"
+        />
         <div v-if="isAdmin" class="edit-form__row">
           <AppInput
             v-model="editForm.built_by"
@@ -764,6 +813,15 @@ const kindVariant: Record<string, 'warning' | 'danger' | 'info'> = {
 .mono {
   font-family: var(--font-mono);
   font-size: 13px;
+}
+
+.registry__list .registry__wide {
+  grid-column: 1 / -1;
+}
+
+.registry__list dd.registry__fc {
+  white-space: nowrap;
+  font-size: 12px;
 }
 
 .registry__ops {

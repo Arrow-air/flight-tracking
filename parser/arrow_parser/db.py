@@ -21,6 +21,8 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .fc import aircraft_label, mismatch_warning, other_fc_warning
+
 DEFAULT_DB_URL = "postgresql://postgres:postgres@127.0.0.1:54322/postgres"
 
 
@@ -138,10 +140,48 @@ def build_summary_row(log_id: Any, s: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def fc_mismatch(conn: psycopg.Connection, flight_id: Any,
+                fc_uid: str | None) -> str | None:
+    """The warning for a log filed under the wrong aircraft, else None:
+    its flight controller is linked to another aircraft than its flight's,
+    or its flight's aircraft is linked to a different flight controller (a
+    swapped or borrowed controller, or the wrong aircraft picked). Read-only:
+    the parser never sets aircraft.fc_uid. None too before migration
+    20261211120000."""
+    if not fc_uid or flight_id is None:
+        return None
+    if "fc_uid" not in table_columns(conn, "aircraft"):
+        return None
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT a.serial, a.name FROM aircraft a "
+            "WHERE a.fc_uid = %s AND a.id IS DISTINCT FROM "
+            "(SELECT f.aircraft_id FROM flights f WHERE f.id = %s)",
+            (fc_uid, flight_id))
+        row = cur.fetchone()
+        if row is not None:
+            return mismatch_warning(fc_uid, aircraft_label(row[0], row[1]))
+        cur.execute(
+            "SELECT a.serial, a.name, a.fc_uid FROM flights f "
+            "JOIN aircraft a ON a.id = f.aircraft_id "
+            "WHERE f.id = %s AND a.fc_uid IS NOT NULL AND a.fc_uid <> %s",
+            (flight_id, fc_uid))
+        row = cur.fetchone()
+    if row is None:
+        return None
+    return other_fc_warning(fc_uid, aircraft_label(row[0], row[1]), row[2])
+
+
 def write_results(conn: psycopg.Connection, log_id: Any,
-                  result: dict[str, Any], sanitized_path: str | None) -> None:
+                  result: dict[str, Any], sanitized_path: str | None,
+                  warning: str | None = None) -> None:
     """Write summary/series/params + flip flight_logs to parsed.
-    One transaction; raises (and rolls back) on any 0-row write."""
+    One transaction; raises (and rolls back) on any 0-row write.
+
+    `warning` goes in flight_logs.error, the per-log message the flight card
+    and the log status page already show; a parsed log with one is still
+    parsed. Without one the column is cleared, so a parsed log never keeps an
+    earlier failure's text."""
     s = result["summary"]
     try:
         summary_row = build_summary_row(log_id, s)
@@ -177,6 +217,14 @@ def write_results(conn: psycopg.Connection, log_id: Any,
             vals.append(sanitized_path)
         if "parsed_at" in fl_cols:
             sets.append("parsed_at=now()")
+        # migration 20261211120000: the board line's flight controller
+        for col in ("fc_uid", "fc_board"):
+            if col in fl_cols:
+                sets.append(f"{col}=%s")
+                vals.append(s.get(col))
+        if "error" in fl_cols:
+            sets.append("error=%s")
+            vals.append(warning)
         vals.append(log_id)
         with conn.cursor() as cur:
             cur.execute(
