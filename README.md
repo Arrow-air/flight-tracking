@@ -143,122 +143,65 @@ which no browser can reach from an https page. The app then uses single-request 
 (storage's `FILE_SIZE_LIMIT`, no resume). To check: start an upload of a log over 6 MB and
 look at the `Location` header of the `POST …/upload/resumable` response.
 
-## Upload keys
+## Keys
 
-A card reader or a companion computer uploads logs with its owner's upload key. People
-make keys on their profile page (a name, and 90 days, 1 year or never; the key is shown
-once) and revoke them there; admins see and revoke everyone's on the admin page. Up to
-20 active keys per person.
+People and their agents upload and pull logs with keys they make on their profile page:
+[docs/keys.md](docs/keys.md) is the how-to for people (Mac, Linux, Windows),
+[docs/agents.md](docs/agents.md) the API and CLI for scripts and AI agents (the app serves it
+at `/agents.md`, and `/llms.txt` points to both; `public/agents.md` is a copy a test keeps
+equal). The CLI is `tools/arrow_flights.py` (upload, pull, list, whoami; one file, Python 3.9+,
+standard library only); `tools/flights_upload.py` is v2.8's name for its upload, kept as a
+shim that says everything the way v2.8 did. Installers: `tools/flights-upload/`.
 
-**What a key can do:** add logs, as its owner, to aircraft its owner can write (any but retired),
-one file at a time. Each log gets a flight the way the upload page makes one (title = the
-file name, no pilot, the owner's GPS-private default) and is recorded as the owner's,
-with the key in `flight_logs.upload_key_id`.
+**Security model.** A key never becomes a sign-in. GoTrue accepts any token signed with the
+project's JWT secret that names a user, whatever its audience, and lets it change the account
+(`PUT /auth/v1/user`), and this database is shared with the Arrow superapp. So a key is never
+traded for a user token. It works only through the `key_*` database functions (SECURITY
+DEFINER, callable by anon, the key in the JSON body, never in a URL or a header). Inside a
+call the database acts as the owner, so defaults, triggers and permission checks see them;
+the caller's claims are put back before the call returns (on an error the rollback does it),
+so nothing else in the same request, such as a second call batched into one GraphQL request,
+runs as the owner.
 
-**What it can't:** sign in, change the account, read anything beyond its owner's aircraft
-list and whether given checksums are already uploaded, edit or delete anything, or link
-a flight controller to an aircraft. A log whose flight controller is linked to another
-aircraft is refused; so is one for an aircraft linked to a different flight controller,
-unless the uploader asks for it (`p_allow_mismatch`).
+- **Scopes** (`upload_keys.scopes`, v2.9): `upload` and/or `download`; keys from before v2.9
+  are `{upload}`. Each function takes only keys with its scope (`app.use_key`); a key without
+  it gets the same refusal as a bad key (28000) with a hint naming the scope.
+- **Uploading** (v2.6, `20261211130000_v26_upload_keys.sql`): add logs, as the owner, to
+  aircraft the owner can write (any but retired); the bytes go to storage with an upload
+  token for one path, good for two hours. Logs are filed by flight controller; a key never
+  links one.
+- **Downloading** (v2.9, `20261211150000_v29_download_keys.sql`): a key reads what its owner
+  reads signed in, no more. The log list, summaries and parameters are fleet-visible, and so
+  is every GPS-stripped copy (`flight-logs-sanitized`). A raw log only where storage's "raw
+  logs owner or admin read" policy lets the owner (`app.key_can_read_raw`: admin, flight not
+  GPS-private, or made, piloted or this log uploaded by the owner; narrower than
+  `app.can_view_raw_gps`, which counts the uploader for every log on the flight). The series
+  (`flight_log_series`) aren't reachable. A download is a storage signed URL for one object,
+  minted in SQL like storage's own: HS256 over `{url, scope: 'download', iat, exp}`, 10
+  minutes. Every URL given is a row in `key_download_grants` (owners read theirs, admins all;
+  no client writes; not in the generic audit trail).
+- Storage before 1.60.7 also takes a download-shaped token (ours, or the app's own 1-hour
+  links) on its upload route for the same path, where it can only create the object if
+  nothing is there (no overwrite). 1.60.7 and later bind a token to download or upload.
 
-**Why it never signs in:** GoTrue accepts any token signed with the project's JWT secret
-that names a user, whatever its audience, and lets it change the account
-(`PUT /auth/v1/user`), and this database is shared with the Arrow superapp. So a key is
-never traded for a user token. It works only through the `key_*` database functions
-(SECURITY DEFINER; each one upload step done as the owner), and the bytes go to storage
-with an upload token for one file path, good for two hours. That token names no user:
-GoTrue and PostgREST refuse it, and storage refuses it on any other path. Inside a call
-the database acts as the owner (defaults, triggers and permission checks all see them);
-the caller is put back before the call returns, so nothing else in the same request, such
-as a second call batched into one GraphQL request, runs as the owner.
-
-Only a key's sha256 is stored, in a column no client can read; the audit trail records
-keys made and revoked without it. A key stops at once when it's revoked or expires, or
-when its owner is banned or deleted.
-
-For an uploader: every call is `POST /rest/v1/rpc/<function>` with the anon key as
-`apikey` and the key in the JSON body (never in a URL).
-
-| Step | Call | Gives |
-| --- | --- | --- |
-| Who am I | `key_whoami(p_key)` | owner, key, aircraft the owner can write, retired ones left out (with `fc_uid`) |
-| What's already here | `key_known_checksums(p_key, p_checksums)`, up to 1000 sha256 | those on the app, except this key's unfinished uploads |
-| Start | `key_begin_upload(p_key, p_aircraft_id, p_file_name, p_checksum, p_size_bytes, p_started_at, p_fc_uid, p_fc_board, p_session_id, p_title, p_allow_mismatch)` | `flight_id`, `log_id`, `object_path`, `token`, `token_expires_at`, `put_path`, `tus_path`, `resumed`, `object_exists` |
-| Upload | `PUT <put_path>`, or tus to `<tus_path>` with header `x-signature: <token>` and 6 MB chunks | |
-| Finish | `key_finish_upload(p_key, p_log_id)` | the log is queued for the parser |
-| Or give up | `key_fail_upload(p_key, p_log_id, p_error)` | the log says the upload didn't finish |
-
-Starting the same file again with the same key resumes it in the same rows with a fresh
-token (`resumed: true`). Refusals come back as PostgREST errors: `28000` (HTTP 403) the
-key isn't accepted, `22023` (400) a bad argument, `23505` (409) the log is already on the
-app, anything else (400) in words.
+Only a key's sha256 is stored, in a column no client can read; the audit trail records keys
+made and revoked without it. A key stops at once when it's revoked or expires, or when its
+owner is banned or deleted. Up to 20 active keys per person.
 
 Signing needs the JWT secret as `app.settings.jwt_secret`. Production's PostgREST sets it
 in every request (`PGRST_APP_SETTINGS_JWT_SECRET`); a local stack from the Supabase CLI
-has it at database level already. Tests: `tests/keys/run.sh` (SQL matrix, then the HTTP
-end to end on the dev stack).
+has it at database level already.
 
-## Uploading with a key
-
-`tools/flights_upload.py` is the uploader for keys: one file, Python 3.9 or newer, standard
-library only (macOS's `/usr/bin/python3`, Debian's `python3`). It runs by hand, on a Mac
-with a card reader (every card, as it's mounted) and on a companion computer (a timer).
-
-1. **Make a key** on your profile page (Upload keys): a name like "Barn MacBook card
-   reader" and an expiry. It's shown once.
-2. **Save it** where only you can read it (a key file others can read is refused), and check
-   it:
-
-   ```sh
-   (umask 077; mkdir -p ~/.config/arrow-flights; pbpaste > ~/.config/arrow-flights/key)
-   python3 -I tools/flights_upload.py whoami   # owner, key, aircraft you can upload to
-   ```
-
-   (`pbpaste` is the Mac clipboard; elsewhere `cat > ~/.config/arrow-flights/key`, paste,
-   Ctrl-D.) `--key-file FILE` or `FLIGHTS_UPLOAD_KEY` work too.
-3. **Upload** files and folders (`*.bin`, any case, folders searched all the way down), or
-   every mounted card's `APM/LOGS` with `--cards`:
-
-   ```sh
-   python3 -I tools/flights_upload.py --dry-run ~/Downloads/logs   # what it would do
-   python3 -I tools/flights_upload.py ~/Downloads/logs
-   python3 -I tools/flights_upload.py --cards
-   ```
-
-   Each log goes to the aircraft linked to its flight controller (the board line it
-   starts with), always. A log whose flight controller isn't linked to an aircraft you can
-   upload to goes to `--aircraft SERIAL` when you give one (refused if that aircraft is
-   linked to another flight controller, unless `--force-aircraft`); otherwise it's left
-   **unmatched** and its flight controller ID is printed: link it on the aircraft's page
-   and the next run files it. Logs already on the app are skipped by checksum, logs
-   changed in the last 2 minutes (`--min-age`) wait for a later run, and nothing on the card
-   is changed or deleted. Each log gets a flight the way the upload page makes one (the
-   file name as title, no pilot, your GPS-private default), one session per aircraft per
-   run, and the parser does the rest. The bytes go up with tus in 6 MB chunks, the storage
-   token in a header, never in a URL; an upload cut short is resumed by the next run.
-
-   It prints a line per file (uploaded, already there, unmatched, too new, failed) and a
-   summary; `--json` gives JSON lines, `--log FILE` appends the same lines. Exit 0 when
-   nothing failed, 1 when something did, 2 for a key or config problem. It remembers each
-   file's checksum in a state file in your cache folder, so a card that goes back in isn't
-   read end to end again, and only one run goes at a time. The key and the storage tokens
-   are never printed, not even with `--verbose`.
-4. **Card watcher on a Mac**: `tools/flights-upload/macos/install.sh` copies the uploader to
-   `~/Library/Application Support/arrow-flights/`, asks for the key if it isn't saved yet,
-   and installs a LaunchAgent that runs `--cards --notify` every time a volume is mounted.
-   Each run appends to `~/Library/Logs/arrow-flights/upload.log`; a notification says when
-   logs were uploaded, failed or left unmatched. The first card makes macOS ask whether
-   python3 may access files on a removable volume: someone at the Mac has to click Allow,
-   once (System Settings > Privacy & Security > Files and Folders, if it was refused).
-   `uninstall.sh` takes it out again. `FLIGHTS_UPLOAD_ARGS="--aircraft Q-0003"` before
-   `install.sh` adds a fallback aircraft to every run.
-5. **Companion computer**: a systemd timer uploads its log folder every 5 minutes;
-   `tools/flights-upload/linux/README.md` has the install lines.
-
-Against the local dev stack: `--api-url http://127.0.0.1:54321 --anon-key <ANON_KEY from
-supabase status>` (or `FLIGHTS_API_URL` / `FLIGHTS_ANON_KEY`). Tests: `tests/uploader/run.sh`
-(unit tests under every python3 here, then the end to end on the dev stack with the
-fixture logs and the dev parser).
+**Tests.** `tests/keys/run.sh`: the SQL matrix (`keys_matrix.sql`: keys, scopes, every
+function's refusals, what each kind of member may list and download, the grant trail,
+grants and search paths), then the HTTP end to end on the dev stack (real GoTrue, PostgREST
+and Storage: uploads, signed downloads, tokens refused elsewhere). `tests/uploader/run.sh`:
+the CLI's unit tests against a fake API under every python3 here (macOS's is 3.9, the oldest
+supported), then the end to end on the dev stack: uploads through `flights_upload.py`, the
+dev parser, then pulls (GPS-stripped, raw, parameters, a second run that fetches nothing).
+CI (`.github/workflows/tools.yml`) runs the unit tests on Ubuntu, macOS and Windows with
+Python 3.9 and 3.13. Against the local stack the CLI takes `--api-url http://127.0.0.1:54321
+--anon-key <ANON_KEY from supabase status>` (or `FLIGHTS_API_URL` / `FLIGHTS_ANON_KEY`).
 
 ## Deployment
 

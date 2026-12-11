@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Upload keys end to end on the local dev stack: real GoTrue, PostgREST and
-Storage, called the way an uploader would (stdlib only, like the uploader).
+"""Keys end to end on the local dev stack: real GoTrue, PostgREST and
+Storage, called the way an uploader or a puller would (stdlib only, like the
+tool).
 
 What it proves:
   * a person signs in and makes a key; the key's hash isn't readable;
@@ -11,7 +12,13 @@ What it proves:
     is running (--expect-parsed waits for it);
   * the storage upload token is good for its one path and nothing else:
     GoTrue and PostgREST refuse it, storage refuses it on another path;
-  * the key isn't a bearer token anywhere, and a revoked key stops at once.
+  * the key isn't a bearer token anywhere, and a revoked key stops at once;
+  * v2.9: a download-only key lists both logs and gets a signed link per log
+    that returns the exact bytes with nothing else sent, raw and GPS-stripped;
+    the link is refused on another path, once expired, by GoTrue and
+    PostgREST, and for an upload (scope download); every link is in
+    key_download_grants for its owner; an upload key can't pull and a
+    download key can't upload; the download key isn't a bearer either.
 
 Usage, from the main checkout with the dev stack up:
   python3 tests/keys/e2e.py [--small FILE] [--big FILE] [--expect-parsed]
@@ -148,6 +155,10 @@ def cleanup(api):
         api.call("DELETE", f"/storage/v1/object/{bucket}",
                  {"apikey": api.service, "Authorization": f"Bearer {api.service}"}, body={"prefixes": names})
     psql("""
+      delete from public.key_download_grants
+       where key_id in (select id from public.upload_keys where name like 'e2e %')
+          or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
+                            where a.serial like 'E2E-KEY-%');
       delete from public.flights where aircraft_id in (select id from public.aircraft where serial like 'E2E-KEY-%');
       delete from public.aircraft_operators where aircraft_id in (select id from public.aircraft where serial like 'E2E-KEY-%');
       delete from public.aircraft where serial like 'E2E-KEY-%';
@@ -367,11 +378,161 @@ def run(api, ac, small, big, sizes, sums, args):
     else:
         print("(parse not checked: pass --expect-parsed with the dev parser running)")
 
+    run_downloads(api, ac, small, sizes, sums, b1, b2, key, user_token, args)
+
     # --- revoke -------------------------------------------------------------
     code, rv = api.rpc("revoke_upload_key", {"p_id": made["id"]}, bearer=user_token)
     check("the owner revokes the key", code == 200 and rv.get("revoked_at"), f"{code} {rv}")
     code, body = api.rpc("key_whoami", {"p_key": key})
     check("a revoked key stops at once (403, 28000)", code == 403 and body.get("code") == "28000", f"{code} {body}")
+
+
+def get(api, path, headers=None):
+    """A GET with only the given headers (no apikey): what a signed link needs."""
+    req = urllib.request.Request(api.url + path, method="GET", headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def run_downloads(api, ac, small, sizes, sums, b1, b2, up_key, user_token, args):
+    """v2.9: a download key, the three download functions, and the links."""
+    big_path = [p for p in sizes if p != small][0]
+    code, made = api.rpc("create_upload_key", {"p_name": "e2e downloader", "p_scopes": ["download"]},
+                         bearer=user_token)
+    dkey = made.get("key", "") if isinstance(made, dict) else ""
+    check("create_upload_key with p_scopes [download]: a download-only key", code == 200
+          and dkey.startswith("aft_") and made.get("scopes") == ["download"], f"{code} {made}")
+    code, me = api.rpc("key_whoami", {"p_key": dkey})
+    check("key_whoami takes it and says its scopes", code == 200 and me["key"]["scopes"] == ["download"],
+          f"{code} {me}")
+    code, me = api.rpc("key_whoami", {"p_key": up_key})
+    check("the v2.6 key says it's upload-only", code == 200 and me["key"]["scopes"] == ["upload"], f"{code} {me}")
+
+    code, body = api.rpc("key_list_logs", {"p_key": up_key, "p_filter": {}})
+    check("the upload key can't list logs (403, 28000; the hint names download)", code == 403
+          and body.get("code") == "28000" and "can't download" in (body.get("hint") or ""), f"{code} {body}")
+    code, body = api.rpc("key_begin_upload", {
+        "p_key": dkey, "p_aircraft_id": ac["E2E-KEY-1"], "p_file_name": "never.BIN", "p_checksum": "0" * 64,
+        "p_size_bytes": 10})
+    check("the download key can't begin an upload (403, 28000; the hint names upload)", code == 403
+          and body.get("code") == "28000" and "can't upload" in (body.get("hint") or ""), f"{code} {body}")
+
+    code, listed = api.rpc("key_list_logs", {"p_key": dkey, "p_filter": {"aircraft": ["e2e-key-1"], "status": "any"}})
+    logs = {x["log_id"]: x for x in listed.get("logs", [])} if code == 200 else {}
+    one, two = logs.get(b1["log_id"], {}), logs.get(b2["log_id"], {})
+    check("key_list_logs: both logs, raw size and sha256, raw readable (the operator uploaded them)",
+          code == 200 and set(logs) == {b1["log_id"], b2["log_id"]} and listed.get("next_cursor") is None
+          and one.get("raw_sha256") == sums[small] and one.get("raw_size") == sizes[small]
+          and two.get("raw_sha256") == sums[big_path] and one.get("can_raw") is True and two.get("can_raw") is True
+          and one.get("aircraft", {}).get("serial") == "E2E-KEY-1"
+          and one.get("file_name") == os.path.basename(small), f"{code} {json.dumps(listed)[:600]}")
+
+    code, urls = api.rpc("key_download_urls", {"p_key": dkey, "p_log_ids": [b1["log_id"], b2["log_id"]],
+                                              "p_variant": "raw"})
+    items = {x["log_id"]: x for x in urls.get("logs", [])} if code == 200 else {}
+    ok = check("key_download_urls (raw): a signed path per log, 600 s, with size and sha256", code == 200
+               and len(items) == 2 and all(
+                   x.get("path", "").startswith("/storage/v1/object/sign/flight-logs/") and x.get("expires_in") == 600
+                   and "?token=eyJ" in x.get("path", "") for x in items.values())
+               and items[b1["log_id"]].get("sha256") == sums[small]
+               and items[b1["log_id"]].get("size") == sizes[small], f"{code} {str(urls)[:400]}")
+    if not ok:
+        return
+    got = {}
+    for log_id, path in ((b1["log_id"], small), (b2["log_id"], big_path)):
+        code, data = get(api, items[log_id]["path"])
+        got[path] = (code, hashlib.sha256(data).hexdigest(), len(data))
+    check("a signed GET with nothing but the link: each log's exact bytes", all(
+        got[p] == (200, sums[p], sizes[p]) for p in got), json.dumps(got))
+
+    token = items[b1["log_id"]]["path"].split("?token=", 1)[1]
+    other = b1["object_path"].rsplit("/", 1)[0] + "/elsewhere.BIN"
+    code, body = get(api, f"/storage/v1/object/sign/flight-logs/{other}?token={token}")
+    check("the link's token on another path: storage refuses it", code == 400 and b"nvalid" in body,
+          f"{code} {body[:200]}")
+    code, body = get(api, f"/storage/v1/object/sign/flight-logs-sanitized/{b1['object_path']}?token={token}")
+    check("the raw link's token in the other bucket: refused", code == 400, f"{code} {body[:200]}")
+    code, _, raw = api.call("GET", "/auth/v1/user", {"Authorization": f"Bearer {token}"})
+    check("GoTrue with a download token refused", code in (401, 403), f"{code} {raw[:200]}")
+    code, _, raw = api.call("GET", "/rest/v1/flight_logs?select=id&limit=1", {"Authorization": f"Bearer {token}"})
+    check("PostgREST with a download token: nothing", code in (401, 403) or (code == 200 and json.loads(raw) == []),
+          f"{code} {raw[:200]}")
+
+    # tokens minted here, signed the way key_download_urls signs them: for an
+    # empty path (may it upload?) and an expired one
+    probe = b1["object_path"].rsplit("/", 1)[0] + "/e2e-scope-probe.BIN"
+    minted = psql(f"""
+      select app.storage_download_token('flight-logs/{probe}', extract(epoch from now())::bigint,
+                                        extract(epoch from now())::bigint + 600)
+             || ' ' ||
+             app.storage_download_token('flight-logs/{b1['object_path']}', extract(epoch from now())::bigint - 1200,
+                                        extract(epoch from now())::bigint - 600);""").split()
+    code, _, raw = api.call("PUT", f"/storage/v1/object/upload/sign/flight-logs/{probe}?token={minted[0]}",
+                            {"Content-Type": "application/octet-stream"}, data=b"not a log")
+    landed = psql(f"select count(*) from storage.objects where bucket_id = 'flight-logs' and name = '{probe}'")
+    check("a download token can't upload, even where nothing is (scope download; storage 1.60.7+)",
+          code >= 400 and landed == "0", f"{code} {raw[:200]} objects={landed}")
+    if landed != "0":
+        api.call("DELETE", "/storage/v1/object/flight-logs",
+                 {"apikey": api.service, "Authorization": f"Bearer {api.service}"}, body={"prefixes": [probe]})
+    code, body = get(api, f"/storage/v1/object/sign/flight-logs/{b1['object_path']}?token={minted[1]}")
+    check("an expired link: storage refuses it", code == 400 and b"exp" in body, f"{code} {body[:200]}")
+
+    # the GPS-stripped copy: the parser's, or (no parser here) a stand-in where the parser puts it
+    stand_in = None
+    if not args.expect_parsed:
+        stand_in = b"GPS-stripped stand-in " + os.urandom(1000)
+        code, _, raw = api.call("POST", f"/storage/v1/object/flight-logs-sanitized/{b1['object_path']}",
+                                {"apikey": api.service, "Authorization": f"Bearer {api.service}",
+                                 "Content-Type": "application/octet-stream"}, data=stand_in)
+        psql(f"update public.flight_logs set status = 'parsed', sanitized_path = object_path "
+             f"where id = '{b1['log_id']}';")
+    code, urls = api.rpc("key_download_urls", {"p_key": dkey, "p_log_ids": [b1["log_id"]]})
+    item = (urls.get("logs") or [{}])[0] if code == 200 else {}
+    code2, data = get(api, item.get("path", "/x"))
+    want = stand_in if stand_in is not None else data
+    check("key_download_urls (default: GPS-stripped): its link returns the sanitized copy",
+          code == 200 and item.get("variant") == "sanitized"
+          and item.get("path", "").startswith("/storage/v1/object/sign/flight-logs-sanitized/")
+          and code2 == 200 and data == want and len(data) == item.get("size") and item.get("sha256") is None,
+          f"{code} {code2} {str(urls)[:300]}")
+
+    code, params = api.rpc("key_log_params", {"p_key": dkey, "p_log_ids": [b1["log_id"]]})
+    entry = (params.get("logs") or [{}])[0] if code == 200 else {}
+    if args.expect_parsed:
+        check("key_log_params: the parameters the parser read", code == 200 and isinstance(entry.get("params"), dict)
+              and len(entry["params"]) > 100, f"{code} {str(params)[:300]}")
+    else:
+        check("key_log_params: no parameters without the parser (no_params)", code == 200
+              and entry.get("error") == "no_params", f"{code} {params}")
+
+    code, _, raw = api.call("GET", f"/rest/v1/key_download_grants?select=log_id,variant,user_id&key_id=eq.{made['id']}"
+                                   "&order=id", {"Authorization": f"Bearer {user_token}"})
+    rows = json.loads(raw) if code == 200 else []
+    check("the owner reads the grants: two raw links and one GPS-stripped, theirs",
+          code == 200 and [(r["log_id"], r["variant"]) for r in rows] == [
+              (b1["log_id"], "raw"), (b2["log_id"], "raw"), (b1["log_id"], "sanitized")]
+          and all(r["user_id"] == me["owner"]["id"] for r in rows), f"{code} {raw[:400]}")
+    code, _, raw = api.call("GET", "/rest/v1/key_download_grants?select=id", {"Authorization": f"Bearer {api.anon}"})
+    check("anon can't read the grants", code in (401, 403), f"{code} {raw[:200]}")
+    code, _, raw = api.call("POST", "/rest/v1/key_download_grants", {"Authorization": f"Bearer {user_token}"},
+                            body={"key_id": made["id"], "user_id": me["owner"]["id"], "log_id": b1["log_id"],
+                                  "flight_id": b1["flight_id"], "variant": "raw", "expires_at": "2030-01-01T00:00:00Z"})
+    check("the owner can't write a grant", code in (401, 403), f"{code} {raw[:200]}")
+
+    kb = {"Authorization": f"Bearer {dkey}"}
+    code, _, raw = api.call("GET", "/auth/v1/user", kb)
+    check("GoTrue with the download key as bearer refused", code in (401, 403), f"{code} {raw[:200]}")
+    code, _, raw = api.call("GET", "/rest/v1/flight_logs?select=id&limit=1", kb)
+    check("PostgREST with the download key as bearer refused", code in (401, 403), f"{code} {raw[:200]}")
+
+    code, rv = api.rpc("revoke_upload_key", {"p_id": made["id"]}, bearer=user_token)
+    code, body = api.rpc("key_list_logs", {"p_key": dkey, "p_filter": {}})
+    check("a revoked download key stops at once (403, 28000)", code == 403 and body.get("code") == "28000",
+          f"{code} {body}")
 
 
 if __name__ == "__main__":

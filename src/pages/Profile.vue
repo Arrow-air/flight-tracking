@@ -8,7 +8,8 @@
  * user_profiles carries no email by design). Everything else is the
  * already-loaded auth store — no extra queries.
  *
- * v2.6: upload keys for the devices that upload your logs
+ * v2.6: upload keys for the devices that upload your logs (v2.9: keys that
+ * also download, for scripts and agents)
  * (components/UploadKeysCard.vue).
  */
 import { computed, onUnmounted, ref } from 'vue';

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Takes the Mac card watcher out again: stops and removes the LaunchAgent and
-# the copied uploader. The key, the state and the log stay unless --all.
+# the copied tool (arrow_flights.py, or flights_upload.py from before v2.9).
+# The key, the state and the log stay unless --all.
 #
 #   tools/flights-upload/macos/uninstall.sh [--all]
 #

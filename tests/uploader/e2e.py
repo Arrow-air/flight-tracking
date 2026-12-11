@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""tools/flights_upload.py end to end on the local dev stack: the CLI run the
-way a card reader runs it (--cards on a card folder, macOS's system python3
-when there is one), against the real key functions, PostgREST and Storage,
-then the dev parser.
+"""tools/arrow_flights.py end to end on the local dev stack: uploads run the
+way a card reader runs them (flights_upload.py, the v2.8 name, --cards on a
+card folder, macOS's system python3 when there is one), against the real key
+functions, PostgREST and Storage, then the dev parser; then pulls with a
+download key.
 
 What it proves:
   * a key a dev user made (in SQL, the way the profile page makes one)
@@ -19,16 +20,24 @@ What it proves:
   * the dev parser turns every uploaded log 'parsed' and reads its flight
     controller (--no-parse skips this);
   * neither the key nor any token appears in anything the CLI printed or
-    logged.
+    logged;
+  * v2.9: a download key pulls every parsed log GPS-stripped (the bytes
+    storage has) with its parameters, and raw (the card's bytes, sha256
+    checked) except a GPS-private log of someone else's, which is reported,
+    not swapped; manifest.jsonl lists them; a second run fetches nothing and
+    gets no link; --dry-run gets no link either.
 
 Usage, from the main checkout with the dev stack up:
-  python3 tests/uploader/e2e.py [--no-parse] [--python PATH]
+  python3 tests/uploader/e2e.py [--no-parse] [--python PATH] [--cli FILE]
+--cli runs the uploads with another copy of the uploader, e.g. the v2.8
+flights_upload.py a device has installed, to show it still works here.
 It needs fixtures/nas-logs (gitignored) and makes aircraft E2E-UPL-1..3 for
 operator@example.com through psql in the db container. If another aircraft
 holds the fixtures' flight controller, it's unlinked for the run and linked
 again after. Everything the run makes is removed at the end.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -43,7 +52,8 @@ import uuid
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-CLI = os.path.join(REPO, "tools", "flights_upload.py")
+CLI = os.path.join(REPO, "tools", "flights_upload.py")  # the v2.8 name: a shim for arrow_flights.py upload
+TOOL = os.path.join(REPO, "tools", "arrow_flights.py")
 FIXTURES = os.path.join(REPO, "fixtures", "nas-logs")
 OPERATOR = "33333333-3333-3333-3333-333333333333"
 ADMIN = "11111111-1111-1111-1111-111111111111"
@@ -106,6 +116,10 @@ def cleanup(api, held):
         api.call("DELETE", f"/storage/v1/object/{bucket}",
                  {"apikey": api.service, "Authorization": f"Bearer {api.service}"}, body={"prefixes": names})
     psql("""
+      delete from public.key_download_grants
+       where key_id in (select id from public.upload_keys where name like 'e2e cli %')
+          or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
+                            where a.serial like 'E2E-UPL-%');
       delete from public.flights where aircraft_id in (select id from public.aircraft where serial like 'E2E-UPL-%');
       delete from public.aircraft_operators where aircraft_id in (select id from public.aircraft where serial like 'E2E-UPL-%');
       delete from public.aircraft where serial like 'E2E-UPL-%';
@@ -114,14 +128,14 @@ def cleanup(api, held):
         psql(f"update public.aircraft set fc_uid = '{fc}' where serial = '{serial}' and fc_uid is null;")
 
 
-def make_key():
+def make_key(name="e2e cli uploader", scopes="{upload}"):
     """As the profile page makes one: create_upload_key as the signed-in operator."""
     out = psql(f"""
       begin;
       select set_config('request.jwt.claims', '{{"sub":"{OPERATOR}","role":"authenticated"}}', true);
       select set_config('request.jwt.claim.sub', '{OPERATOR}', true);
       set local role authenticated;
-      select (public.create_upload_key('e2e cli uploader', null))::text;
+      select (public.create_upload_key('{name}', null, '{scopes}'))::text;
       commit;""")
     made = json.loads(out.splitlines()[-1])
     return made["key"], made["id"]
@@ -132,6 +146,8 @@ def main():
     ap.add_argument("--no-parse", action="store_true", help="don't run the dev parser")
     ap.add_argument("--python", default="/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable,
                     help="the python that runs the CLI (default: the system one)")
+    ap.add_argument("--cli", default=CLI, metavar="FILE",
+                    help="the uploader that uploads (default tools/flights_upload.py, which runs arrow_flights.py)")
     args = ap.parse_args()
     if not all(os.path.exists(os.path.join(FIXTURES, n)) for n in
                ("00000021.BIN", "00000037.BIN", "00000009.BIN", "00000010.BIN", "00000011.BIN", "00000012.BIN")):
@@ -185,7 +201,7 @@ def run(api, st, tmp, args):
 
     def cli(*argv, use_state=True):
         os.utime(os.path.join(card, "00000051.BIN"), None)  # still being written
-        cmd = [args.python, "-I", "-B", CLI, "--key-file", key_file]
+        cmd = [args.python, "-I", "-B", args.cli, "--key-file", key_file]
         if use_state:
             cmd += ["--state", state, "--log", log]
         p = subprocess.run(cmd + list(argv), capture_output=True, text=True, env=env, timeout=600)
@@ -209,7 +225,7 @@ def run(api, st, tmp, args):
            where a.serial like 'E2E-UPL-%' {where} order by 2""").splitlines() if r]
 
     py = subprocess.run([args.python, "--version"], capture_output=True, text=True).stdout.strip()
-    print(f"(CLI under {args.python}: {py})")
+    print(f"(CLI under {args.python}: {py}; uploads with {args.cli})")
 
     # --- who am I ------------------------------------------------------------
     p = cli("whoami", use_state=False)
@@ -339,6 +355,13 @@ def run(api, st, tmp, args):
               {x[1]: (x[2], x[14]) for x in r} == {n: ("parsed", u) for n, u in want.items()},
               f"watcher exit {pr.returncode}: {pr.stderr[-400:]} {[(x[1], x[2], x[14]) for x in r]}")
 
+    # --- pull with a download key -------------------------------------------------
+    dkey = None
+    if args.no_parse:
+        print("(pull not checked: it needs the parser's GPS-stripped copies; --no-parse)")
+    else:
+        dkey = pull(api, st, tmp, args, card, env)
+
     # --- revoked -----------------------------------------------------------------
     psql(f"update public.upload_keys set revoked_at = now() where id = '{key_id}';")
     p = cli("--cards")
@@ -350,10 +373,115 @@ def run(api, st, tmp, args):
         outputs.append(f.read())
     everything = "\n".join(outputs)
     check("the key never appears in any output or the --log file", key not in everything)
+    check("nor the download key", dkey is None or dkey not in everything)
     check("no token either (nothing JWT-shaped, nothing key-shaped)",
           "eyJ" not in everything and not re.search(r"aft_[A-Za-z0-9_-]{43}", everything)
           and st["ANON_KEY"] not in everything)
     check("the --log file has every run's lines", everything.count("2 uploaded, 0 already there, 1 unmatched") >= 2)
+
+
+def pull(api, st, tmp, args, card, env):
+    dkey, _ = make_key("e2e cli puller", "{download}")
+    key_file = os.path.join(tmp, "pull-key")
+    with open(key_file, "w") as f:
+        f.write(dkey + "\n")
+    os.chmod(key_file, 0o600)
+    out_dir = os.path.join(tmp, "pulled")
+    serials = ["--aircraft", "E2E-UPL-1", "--aircraft", "e2e-upl-2", "--aircraft", "E2E-UPL-3"]
+    # someone else's GPS-private log: the admin's flight, the admin's upload
+    psql(f"""
+      update public.flights set created_by = '{ADMIN}'
+       where id = (select flight_id from public.flight_logs where object_path like '%00000060.BIN');
+      update public.flight_logs set uploaded_by = '{ADMIN}' where object_path like '%00000060.BIN';""")
+
+    def tool(*argv):
+        p = subprocess.run([args.python, "-I", "-B", TOOL, *argv[:1], "--key-file", key_file, *argv[1:]],
+                           capture_output=True, text=True, env=env, timeout=600)
+        outputs.append(p.stdout + p.stderr)
+        return p
+
+    def grants():
+        return int(psql("select count(*) from public.key_download_grants g join public.upload_keys k "
+                        "on k.id = g.key_id where k.name = 'e2e cli puller'"))
+
+    rows = {r.split("|")[0]: r.split("|")[1:] for r in psql("""
+      select regexp_replace(fl.object_path, '^.*_', ''), fl.id, fl.sanitized_path, fl.checksum, fl.size_bytes
+        from public.flight_logs fl join public.flights f on f.id = fl.flight_id
+        join public.aircraft a on a.id = f.aircraft_id
+       where a.serial like 'E2E-UPL-%' and fl.status = 'parsed'""").splitlines() if r}
+
+    p = tool("list", *serials)
+    check("list: the six parsed logs", p.returncode == 0 and p.stdout.strip().splitlines()[-1] == "6 logs",
+          p.stdout + p.stderr)
+    p = tool("pull", *serials, "--out", out_dir, "--dry-run")
+    check("pull --dry-run: six to pull, no link asked for, nothing written", p.returncode == 0
+          and p.stdout.strip().splitlines()[-1].startswith("dry run: 6 to pull") and grants() == 0
+          and not os.path.exists(out_dir), p.stdout + p.stderr)
+
+    # GPS-stripped, with parameters
+    p = tool("pull", *serials, "--out", out_dir, "--params", "--json")
+    objs = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()]
+    pulled = [o for o in objs if o.get("outcome") == "pulled"]
+    check("pull: six GPS-stripped logs and their parameters", p.returncode == 0 and len(pulled) == 6
+          and objs[-1]["summary"]["pulled"] == 6 and all(o["params"] for o in pulled), p.stdout[-800:] + p.stderr)
+    same = []
+    for o in pulled:
+        name = o["file"].rsplit("/", 1)[1].upper()
+        stored = rows.get(name)
+        code, _, data = api.call("GET", f"/storage/v1/object/flight-logs-sanitized/{stored[1]}",
+                                 {"apikey": api.service, "Authorization": f"Bearer {api.service}"})
+        with open(o["path"], "rb") as f:
+            mine = f.read()
+        with open(o["params"], encoding="utf-8") as f:
+            params = json.load(f)
+        same.append(code == 200 and mine == data and o["file"].startswith(o["aircraft"] + "/")
+                    and len(params) > 100 and "ATC_RAT_RLL_P" in params)
+    check("each file is the GPS-stripped copy storage has, under <serial>/<date>/, params beside it",
+          len(same) == 6 and all(same), same)
+    with open(os.path.join(out_dir, "manifest.jsonl"), encoding="utf-8") as f:
+        manifest = [json.loads(ln) for ln in f]
+    check("manifest.jsonl: a line per log, its metadata and where it is", len(manifest) == 6
+          and {m["log_id"] for m in manifest} == {r[0] for r in rows.values()}
+          and all(m["variant"] == "sanitized" and m["path"] and m["status"] == "parsed" and m["fc_uid"]
+                  and m["aircraft"]["serial"].startswith("E2E-UPL-") for m in manifest), manifest[:1])
+    n = grants()
+    check("six links given, six grants recorded", n == 6, n)
+
+    # raw: the card's bytes, except someone else's GPS-private log
+    p = tool("pull", *serials, "--out", out_dir, "--raw", "--json")
+    objs = [json.loads(ln) for ln in p.stdout.splitlines() if ln.strip()]
+    by = {o["file"].rsplit("/", 1)[1]: o for o in objs if "file" in o}
+    check("pull --raw: five pulled, the admin's GPS-private one reported as no raw access",
+          p.returncode == 0 and sorted(o["outcome"] for o in by.values()) == ["no raw access"] + ["pulled"] * 5
+          and by.get("00000060.raw.bin", {}).get("outcome") == "no raw access"
+          and not os.path.exists(os.path.join(out_dir, by.get("00000060.raw.bin", {}).get("file", "x"))),
+          p.stdout[-800:] + p.stderr)
+    ok = []
+    for name, o in by.items():
+        if o["outcome"] != "pulled":
+            continue
+        stored = rows[name.replace(".raw.bin", ".BIN")]
+        with open(o["path"], "rb") as f:
+            data = f.read()
+        ok.append(hashlib.sha256(data).hexdigest() == stored[2] == o["sha256"] and len(data) == int(stored[3]))
+    card_sums = {n: keys_e2e.sha256(os.path.join(card, n)) for n in ("00000021.BIN", "00000037.BIN")}
+    check("raw files are the logs as uploaded (sha256 = the app's = the card's)", len(ok) == 5 and all(ok)
+          and all(card_sums[n] == rows[n][2] for n in card_sums), ok)
+    n = grants()
+    check("five more grants, none for the refused one", n == 11, n)
+
+    # again: nothing to fetch, no links
+    p1 = tool("pull", *serials, "--out", out_dir, "--params")
+    p2 = tool("pull", *serials, "--out", out_dir, "--raw")
+    check("second runs: everything already there, no link asked for", p1.returncode == 0 and p2.returncode == 0
+          and p1.stdout.strip().splitlines()[-1].startswith("0 pulled (0 B), 6 already there")
+          and p2.stdout.strip().splitlines()[-1].startswith("0 pulled (0 B), 5 already there, 1 no raw access")
+          and grants() == 11, p1.stdout[-300:] + p2.stdout[-300:])
+    with open(os.path.join(out_dir, "manifest.jsonl"), encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    check("the manifest still has a line per log and variant (11)", len(lines) == 11, len(lines))
+    return dkey
+
 
 
 if __name__ == "__main__":

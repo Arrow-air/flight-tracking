@@ -6,13 +6,14 @@
 #   tools/flights-upload/macos/install.sh            (from the repo; again to update)
 #
 # What it does:
-#   * copies tools/flights_upload.py to ~/Library/Application Support/arrow-flights/
-#   * asks for your upload key on stdin when ~/.config/arrow-flights/key is
-#     missing (make one on your profile page), saves it there readable by you
-#     only (600), and checks it with the server (whoami)
+#   * copies tools/arrow_flights.py to ~/Library/Application Support/arrow-flights/
+#     (and removes flights_upload.py there, the name before v2.9)
+#   * asks for your key on stdin when ~/.config/arrow-flights/key is missing
+#     (make one on your profile page with Upload logs ticked), saves it there
+#     readable by you only (600), and checks it with the server (whoami)
 #   * installs the LaunchAgent com.arrowair.flights-upload, which runs
-#     /usr/bin/python3 -I flights_upload.py --cards --notify on every mount
-#     (StartOnMount), and loads it (launchctl bootstrap gui/$UID)
+#     /usr/bin/python3 -I arrow_flights.py upload --cards --notify on every
+#     mount (StartOnMount), and loads it (launchctl bootstrap gui/$UID)
 # Each run appends to ~/Library/Logs/arrow-flights/upload.log and posts a
 # notification when it uploaded, failed, or left logs nobody can place.
 #
@@ -32,9 +33,10 @@ set -euo pipefail
 
 LABEL="com.arrowair.flights-upload"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC="$HERE/../../flights_upload.py"
+SRC="$HERE/../../arrow_flights.py"
 APP_DIR="$HOME/Library/Application Support/arrow-flights"
-SCRIPT="$APP_DIR/flights_upload.py"
+SCRIPT="$APP_DIR/arrow_flights.py"
+OLD_SCRIPT="$APP_DIR/flights_upload.py"  # v2.8's name
 KEY_FILE="$HOME/.config/arrow-flights/key"
 STATE="$HOME/Library/Caches/arrow-flights/upload-state.json"
 LOG_DIR="$HOME/Library/Logs/arrow-flights"
@@ -48,19 +50,23 @@ if ! "$PY" -I -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; 
   exit 2
 fi
 
-echo "== copying the uploader to $APP_DIR"
+echo "== copying arrow_flights.py to $APP_DIR"
 mkdir -p "$APP_DIR" "$LOG_DIR" "$(dirname "$PLIST")"
 install -m 755 "$SRC" "$SCRIPT"
+if [[ -f "$OLD_SCRIPT" ]]; then
+  rm -f "$OLD_SCRIPT"
+  echo "(removed flights_upload.py, the name before v2.9)"
+fi
 
 if [[ ! -f "$KEY_FILE" ]]; then
-  echo "== no upload key yet at $KEY_FILE"
-  echo "Make one on your profile page (https://flights.arrowair.com/profile, Upload keys),"
+  echo "== no key yet at $KEY_FILE"
+  echo "Make one on your profile page (https://flights.arrowair.com/profile, Keys, Upload logs ticked),"
   printf "then paste it here (it won't show): "
   IFS= read -r -s key || true
   echo
   key="${key//[[:space:]]/}"
   if [[ ! "$key" =~ ^aft_[A-Za-z0-9_-]{43}$ ]]; then
-    echo "That isn't an upload key (aft_ and 43 more characters). Nothing saved; run this again."
+    echo "That isn't a key (aft_ and 43 more characters). Nothing saved; run this again."
     exit 2
   fi
   (umask 077 && mkdir -p "$(dirname "$KEY_FILE")" && printf '%s\n' "$key" > "$KEY_FILE")
@@ -88,7 +94,7 @@ import os, plistlib, shlex, sys
 plist, label, script, key_file, state, log_dir, extra = sys.argv[1:8]
 job = {
     "Label": label,
-    "ProgramArguments": ["/usr/bin/python3", "-I", script, "--cards", "--notify",
+    "ProgramArguments": ["/usr/bin/python3", "-I", script, "upload", "--cards", "--notify",
                          "--key-file", key_file, "--state", state,
                          "--log", os.path.join(log_dir, "upload.log")] + shlex.split(extra),
     # every mount: a card, but also a disk image or a backup disk; a run
@@ -117,7 +123,7 @@ cat <<EOF
 Installed. Put a card in: its logs go up within a minute or two.
   log         $LOG_DIR/upload.log
   run it now  launchctl kickstart gui/$UID/$LABEL
-  by hand     $PY -I "$SCRIPT" --cards --dry-run
+  by hand     $PY -I "$SCRIPT" upload --cards --dry-run
   remove      $HERE/uninstall.sh
 
 The first card makes macOS ask whether python3 may access files on a

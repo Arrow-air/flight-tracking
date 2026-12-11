@@ -1,5 +1,6 @@
 -- =============================================================================
--- Upload key matrix (v2.6, migration 20261211130000_v26_upload_keys.sql)
+-- Key matrix (v2.6 upload keys, migration 20261211130000_v26_upload_keys.sql;
+-- v2.9 scopes and downloads, 20261211150000_v29_download_keys.sql)
 -- Run as postgres after `supabase db reset`, via tests/keys/run.sh, or alone:
 --   docker exec -i supabase_db_flight-tracking psql -U postgres -d postgres \
 --     -v ON_ERROR_STOP=1 -f - < tests/keys/keys_matrix.sql
@@ -21,6 +22,14 @@
 --   finish  key_finish_upload / key_fail_upload
 --   guard   flight_logs.upload_key_id is the key functions' alone
 --   grants  who may execute what; definer functions pin search_path
+--   scope   v2.9: upload and/or download; old keys stay upload-only; each
+--           function takes only keys with its scope
+--   list    key_list_logs: what the owner sees signed in, filters, paging
+--   urls    key_download_urls: GPS-stripped for everyone's, raw only where
+--           the owner may read raw; signed for one object, 10 minutes
+--   params  key_log_params
+--   trail   key_download_grants: every URL recorded, readable by the right
+--           people, written by nobody else
 -- =============================================================================
 
 drop schema if exists tests_keys cascade;
@@ -47,7 +56,20 @@ insert into tests_keys.f values
   ('ac4',    'ae000000-0000-4000-8000-000000000004'),  -- maintenance, oper's
   ('ac5',    'ae000000-0000-4000-8000-000000000005'),  -- active, oper's, no FC
   ('ac6',    'ae000000-0000-4000-8000-000000000006'),  -- active, julius's, FC B
-  ('sess',   '5e000000-0000-4000-8000-000000000001');
+  ('sess',   '5e000000-0000-4000-8000-000000000001'),
+  -- v2.9 downloads: two aircraft, a site, eight flights, nine logs
+  ('acd1',   'ae000000-0000-4000-8000-0000000000d1'),  -- Quiver, active
+  ('acd2',   'ae000000-0000-4000-8000-0000000000d2'),  -- Caribou, maintenance
+  ('site',   '5e000000-0000-4000-8000-0000000000d1'),
+  ('fd1', 'fd000000-0000-4000-8000-000000000001'), ('fd2', 'fd000000-0000-4000-8000-000000000002'),
+  ('fd3', 'fd000000-0000-4000-8000-000000000003'), ('fd4', 'fd000000-0000-4000-8000-000000000004'),
+  ('fd5', 'fd000000-0000-4000-8000-000000000005'), ('fd6', 'fd000000-0000-4000-8000-000000000006'),
+  ('fd7', 'fd000000-0000-4000-8000-000000000007'), ('fd8', 'fd000000-0000-4000-8000-000000000008'),
+  ('ld1', 'dd000000-0000-4000-8000-000000000001'), ('ld2', 'dd000000-0000-4000-8000-000000000002'),
+  ('ld3', 'dd000000-0000-4000-8000-000000000003'), ('ld4', 'dd000000-0000-4000-8000-000000000004'),
+  ('ld5', 'dd000000-0000-4000-8000-000000000005'), ('ld6', 'dd000000-0000-4000-8000-000000000006'),
+  ('ld7', 'dd000000-0000-4000-8000-000000000007'), ('ld8', 'dd000000-0000-4000-8000-000000000008'),
+  ('ld9', 'dd000000-0000-4000-8000-000000000009');
 insert into tests_keys.f select 'quiver', id from public.aircraft_types where name = 'Quiver';
 
 -- Keys made during the run: slot -> the key text (shown once) and its id
@@ -266,6 +288,93 @@ language sql stable as $$
          = split_part(p_token, '.', 3)
 $$;
 
+-- v2.9: a key with chosen scopes, as the profile page makes one
+create or replace function tests_keys.new_scoped_key(p_slot text, p_who text, p_scopes text[])
+returns jsonb language plpgsql as $$
+declare r jsonb; s text; m text; h text;
+begin
+  perform tests_keys.impersonate(tests_keys.fid(p_who));
+  begin
+    r := public.create_upload_key('kt ' || p_slot, now() + interval '1 year', p_scopes);
+  exception when others then
+    get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint;
+    r := tests_keys.err(s, m, h);
+  end;
+  perform tests_keys.unimpersonate();
+  if r ? 'key' then
+    insert into tests_keys.k (slot, key, id) values (p_slot, r ->> 'key', (r ->> 'id')::uuid);
+  end if;
+  return r;
+end $$;
+
+create or replace function tests_keys.list_logs(p_key text, p_filter jsonb default '{}',
+                                                p_cursor text default null, p_limit int default 100)
+returns jsonb language plpgsql as $$
+declare r jsonb; s text; m text; h text;
+begin
+  perform tests_keys.impersonate_anon();
+  begin
+    r := public.key_list_logs(p_key, p_filter, p_cursor, p_limit);
+  exception when others then
+    get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint;
+    r := tests_keys.err(s, m, h);
+  end;
+  perform tests_keys.unimpersonate();
+  return r;
+end $$;
+
+create or replace function tests_keys.urls(p_key text, p_ids uuid[], p_variant text default 'sanitized')
+returns jsonb language plpgsql as $$
+declare r jsonb; s text; m text; h text;
+begin
+  perform tests_keys.impersonate_anon();
+  begin
+    r := public.key_download_urls(p_key, p_ids, p_variant);
+  exception when others then
+    get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint;
+    r := tests_keys.err(s, m, h);
+  end;
+  perform tests_keys.unimpersonate();
+  return r;
+end $$;
+
+create or replace function tests_keys.params(p_key text, p_ids uuid[])
+returns jsonb language plpgsql as $$
+declare r jsonb; s text; m text; h text;
+begin
+  perform tests_keys.impersonate_anon();
+  begin
+    r := public.key_log_params(p_key, p_ids);
+  exception when others then
+    get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint;
+    r := tests_keys.err(s, m, h);
+  end;
+  perform tests_keys.unimpersonate();
+  return r;
+end $$;
+
+-- The fixture names of the logs in a reply, in order ('ld2,ld3'), and with
+-- what each got ('ld1=no_raw_access,ld2=ok').
+create or replace function tests_keys.labels(p jsonb) returns text
+language sql stable as $$
+  select coalesce(string_agg(coalesce((select f.k from tests_keys.f f where f.id::text = e ->> 'log_id'), 'other'),
+                             ',' order by n), '')
+    from jsonb_array_elements(coalesce(p -> 'logs', '[]')) with ordinality x(e, n)
+$$;
+create or replace function tests_keys.outcomes(p jsonb) returns text
+language sql stable as $$
+  select coalesce(string_agg(coalesce((select f.k from tests_keys.f f where f.id::text = e ->> 'log_id'), 'other')
+                             || '=' || coalesce(e ->> 'error', 'ok'), ',' order by n), '')
+    from jsonb_array_elements(coalesce(p -> 'logs', '[]')) with ordinality x(e, n)
+$$;
+
+-- An object in either bucket, as storage leaves it
+create or replace function tests_keys.put_obj(p_bucket text, p_path text, p_size bigint) returns void
+language sql as $$
+  insert into storage.objects (bucket_id, name, metadata)
+  values (p_bucket, p_path, jsonb_build_object('size', p_size, 'mimetype', 'application/octet-stream'));
+$$;
+
 -- Everything this file creates, so a run that stopped halfway doesn't break
 -- the next one.
 create or replace function tests_keys.cleanup() returns void
@@ -275,10 +384,14 @@ declare
 begin
   perform set_config('storage.allow_delete_query', 'true', true);
   delete from storage.objects o
-   where o.bucket_id = 'flight-logs'
+   where o.bucket_id in ('flight-logs', 'flight-logs-sanitized')
      and split_part(o.name, '/', 1) in (select f.id::text from public.flights f
                                          where f.aircraft_id = any (v_ac));
+  delete from public.key_download_grants
+   where key_id in (select id from public.upload_keys where name like 'kt %')
+      or flight_id in (select f.id from public.flights f where f.aircraft_id = any (v_ac));
   delete from public.flights where aircraft_id = any (v_ac);
+  delete from public.sites where name = 'Key matrix site';
   delete from public.aircraft_operators where aircraft_id = any (v_ac);
   delete from public.aircraft where id = any (v_ac);
   delete from public.upload_keys where name like 'kt %';
@@ -1268,13 +1381,16 @@ end $$;
 -- =============================================================================
 
 -- K39 [grants] key functions: anon + authenticated; key making: authenticated;
--- helpers: nobody but the owner
+-- helpers: nobody but the owner. v2.9: one create_upload_key (the
+-- two-argument one is gone, not left as an overload)
 do $$
 declare ok bool := true; d text := ''; f text; r text;
 begin
   foreach f in array array['public.key_whoami(text)', 'public.key_known_checksums(text,text[])',
       'public.key_begin_upload(text,uuid,text,text,bigint,timestamptz,text,text,uuid,text,boolean)',
-      'public.key_finish_upload(text,uuid)', 'public.key_fail_upload(text,uuid,text)'] loop
+      'public.key_finish_upload(text,uuid)', 'public.key_fail_upload(text,uuid,text)',
+      'public.key_list_logs(text,jsonb,text,integer)', 'public.key_download_urls(text,uuid[],text)',
+      'public.key_log_params(text,uuid[])'] loop
     if not (has_function_privilege('anon', f, 'execute') and has_function_privilege('authenticated', f, 'execute')) then
       ok := false; d := d || f || ' not callable; ';
     end if;
@@ -1282,14 +1398,21 @@ begin
       ok := false; d := d || f || ' service_role; ';
     end if;
   end loop;
-  foreach f in array array['public.create_upload_key(text,timestamptz)', 'public.revoke_upload_key(uuid)'] loop
+  foreach f in array array['public.create_upload_key(text,timestamptz,text[])', 'public.revoke_upload_key(uuid)'] loop
     if has_function_privilege('anon', f, 'execute') or not has_function_privilege('authenticated', f, 'execute') then
       ok := false; d := d || f || ' wrong; ';
     end if;
   end loop;
+  if (select count(*) from pg_proc p where p.pronamespace = 'public'::regnamespace
+                                       and p.proname = 'create_upload_key') <> 1 then
+    ok := false; d := d || 'create_upload_key overloads; ';
+  end if;
   foreach f in array array['app.use_upload_key(text)', 'app.storage_upload_token(uuid,text,bigint,bigint)',
       'app.key_upload_unfinished(public.flight_logs,public.upload_keys)', 'app.base64url(bytea)',
-      'public.tg_audit_upload_key()', 'public.tg_flight_log_upload_key_guard()'] loop
+      'public.tg_audit_upload_key()', 'public.tg_flight_log_upload_key_guard()',
+      'app.use_key(text,text)', 'app.key_can_read_raw(uuid,uuid)',
+      'app.storage_download_token(text,bigint,bigint)', 'app.url_path(text)', 'app.log_file_name(text)',
+      'app.key_filter_list(jsonb,text)', 'app.key_filter_time(jsonb,text)', 'app.key_log_ids(uuid[],integer)'] loop
     foreach r in array array['anon', 'authenticated', 'service_role'] loop
       if has_function_privilege(r, f, 'execute') then
         ok := false; d := d || r || ' can run ' || f || '; ';
@@ -1314,8 +1437,18 @@ begin
     ok := false; d := d || '; use_upload_key RAN';
   exception when others then ok := ok and sqlstate = '42501'; d := d || '; ' || sqlstate;
   end;
+  begin
+    perform app.storage_download_token('flight-logs/x', 0, 9999999999);
+    ok := false; d := d || '; storage_download_token RAN';
+  exception when others then ok := ok and sqlstate = '42501'; d := d || '; ' || sqlstate;
+  end;
+  begin
+    perform app.use_key(tests_keys.key('oper1'), null);
+    ok := false; d := d || '; use_key RAN';
+  exception when others then ok := ok and sqlstate = '42501'; d := d || '; ' || sqlstate;
+  end;
   perform tests_keys.unimpersonate();
-  perform tests_keys.record('grants', 'K40- anon calling app.storage_upload_token / app.use_upload_key denied', ok, d);
+  perform tests_keys.record('grants', 'K40- anon calling app.storage_upload_token / storage_download_token / use_upload_key / use_key denied', ok, d);
 end $$;
 
 -- K41 [grants] every definer function pins search_path to ''
@@ -1326,15 +1459,658 @@ begin
          string_agg(p.proname || '=' || p.prosecdef || coalesce(p.proconfig::text, '{}'), ' ')
     into ok, d
     from pg_proc p
-   where p.oid in ('public.create_upload_key(text,timestamptz)'::regprocedure,
+   where p.oid in ('public.create_upload_key(text,timestamptz,text[])'::regprocedure,
                    'public.revoke_upload_key(uuid)'::regprocedure,
                    'public.key_whoami(text)'::regprocedure,
                    'public.key_known_checksums(text,text[])'::regprocedure,
                    'public.key_begin_upload(text,uuid,text,text,bigint,timestamptz,text,text,uuid,text,boolean)'::regprocedure,
                    'public.key_finish_upload(text,uuid)'::regprocedure,
                    'public.key_fail_upload(text,uuid,text)'::regprocedure,
-                   'public.tg_audit_upload_key()'::regprocedure);
+                   'public.tg_audit_upload_key()'::regprocedure,
+                   'public.key_list_logs(text,jsonb,text,integer)'::regprocedure,
+                   'public.key_download_urls(text,uuid[],text)'::regprocedure,
+                   'public.key_log_params(text,uuid[])'::regprocedure);
   perform tests_keys.record('grants', 'K41 definer functions: SECURITY DEFINER with search_path ''''', ok, d);
+end $$;
+
+-- =============================================================================
+-- scope — v2.9: what each key may do
+-- =============================================================================
+
+-- K42 [scope+] keys are made with upload (the default), download or both,
+-- upload first and each once; the v2.6 page's two-argument call still makes
+-- an upload key
+do $$
+declare ok bool; r1 jsonb; r2 jsonb; r3 jsonb; r4 jsonb; d text;
+begin
+  r1 := tests_keys.new_scoped_key('dl_oper', 'oper', '{download}');
+  r2 := tests_keys.new_scoped_key('both', 'oper', '{download,upload,download}');
+  r3 := tests_keys.new_key('up_oper', 'oper');                   -- create_upload_key(name)
+  perform tests_keys.impersonate(tests_keys.fid('oper'));
+  r4 := public.create_upload_key('kt two-arg', now() + interval '1 day');  -- the v2.6 profile page
+  perform tests_keys.unimpersonate();
+  ok := r1 -> 'scopes' = '["download"]' and r2 -> 'scopes' = '["upload", "download"]'
+        and r3 -> 'scopes' = '["upload"]' and r4 -> 'scopes' = '["upload"]'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('dl_oper')) = '{download}'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('both')) = '{upload,download}'
+        and (select scopes from public.upload_keys where id = (r4 ->> 'id')::uuid) = '{upload}';
+  d := concat_ws(' ', r1 -> 'scopes', r2 -> 'scopes', r3 -> 'scopes', r4 -> 'scopes');
+  perform tests_keys.new_scoped_key('dl_julius', 'julius', '{download}');
+  perform tests_keys.new_scoped_key('dl_thomas', 'thomas', '{download}');
+  perform tests_keys.record('scope', 'K42+ scopes: {upload} by default, {download}, both (upload first, once); the two-argument call still works', ok, d);
+end $$;
+
+-- K43 [scope-] no scopes, unknown ones, a null among them, or another case:
+-- refused, nothing stored
+do $$
+declare ok bool := true; d text := ''; r jsonb; n0 int; v text;
+begin
+  n0 := (select count(*) from public.upload_keys);
+  foreach v in array array['{}', '{admin}', '{upload,admin}', '{upload,NULL}', '{Upload}', 'NULL'] loop
+    r := tests_keys.new_scoped_key('bad', 'oper', case when v = 'NULL' then null else v::text[] end);
+    ok := ok and r ->> 'sqlstate' = '22023';
+    d := d || v || '=' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
+  end loop;
+  ok := ok and (select count(*) from public.upload_keys) = n0;
+  perform tests_keys.record('scope', 'K43- empty, unknown, null or miscased scopes refused (22023), nothing stored', ok, d);
+end $$;
+
+-- K44 [scope] every key from before v2.9 (all the v2.6 tests' keys) is
+-- {upload}, and the table itself refuses anything but a non-empty subset of
+-- {upload, download}, even from its owner
+do $$
+declare ok bool; d text := ''; s text;
+begin
+  ok := (select bool_and(scopes = '{upload}') from public.upload_keys
+          where name like 'kt %' and id not in (tests_keys.kid('dl_oper'), tests_keys.kid('both'),
+                                                tests_keys.kid('dl_julius'), tests_keys.kid('dl_thomas')));
+  foreach s in array array['{}', '{upload,admin}', '{download,NULL}', '{upload,download,upload}'] loop
+    begin
+      update public.upload_keys set scopes = s::text[] where id = tests_keys.kid('up_oper');
+      ok := false; d := d || s || ' STORED; ';
+    exception when check_violation then d := d || s || ' 23514; ';
+    end;
+  end loop;
+  ok := ok and (select scopes from public.upload_keys where id = tests_keys.kid('up_oper')) = '{upload}';
+  perform tests_keys.record('scope', 'K44 old keys are {upload}; the check constraint refuses empty/unknown/null/too many scopes', ok, d);
+end $$;
+
+-- K45 [scope+] key_whoami takes a key of any scope and says which
+do $$
+declare ok bool; a jsonb; b jsonb; c jsonb;
+begin
+  a := tests_keys.whoami(tests_keys.key('up_oper'));
+  b := tests_keys.whoami(tests_keys.key('dl_oper'));
+  c := tests_keys.whoami(tests_keys.key('both'));
+  ok := a -> 'key' -> 'scopes' = '["upload"]' and b -> 'key' -> 'scopes' = '["download"]'
+        and c -> 'key' -> 'scopes' = '["upload", "download"]'
+        and (b -> 'owner' ->> 'id')::uuid = tests_keys.fid('oper')
+        and a -> 'aircraft' = b -> 'aircraft' and b -> 'aircraft' = c -> 'aircraft';
+  perform tests_keys.record('scope', 'K45+ key_whoami for upload, download and both keys, with their scopes', ok,
+    concat_ws(' | ', a -> 'key', b -> 'key', c -> 'key'));
+end $$;
+
+-- K46 [scope-] an upload-only key can't download: list, URLs and params are
+-- refused like a bad key (28000, same words) with a hint naming download;
+-- nothing is granted and the refusal doesn't count as use
+do $$
+declare ok bool := true; d text := ''; r jsonb; n0 int; t0 timestamptz := now() - interval '2 hours';
+begin
+  n0 := (select count(*) from public.key_download_grants);
+  update public.upload_keys set last_used_at = t0 where id = tests_keys.kid('up_oper');
+  foreach r in array array[
+      tests_keys.list_logs(tests_keys.key('up_oper')),
+      tests_keys.urls(tests_keys.key('up_oper'), array[tests_keys.fid('ld2')], 'sanitized'),
+      tests_keys.urls(tests_keys.key('up_oper'), array[tests_keys.fid('ld2')], 'raw'),
+      tests_keys.params(tests_keys.key('up_oper'), array[tests_keys.fid('ld2')])] loop
+    ok := ok and r ->> 'sqlstate' = '28000' and r ->> 'message' = 'upload key not accepted'
+             and r ->> 'hint' like 'This key can''t download logs (its scopes: upload)%';
+    d := d || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
+  end loop;
+  ok := ok and (select count(*) from public.key_download_grants) = n0
+           and (select last_used_at from public.upload_keys where id = tests_keys.kid('up_oper')) = t0;
+  perform tests_keys.record('scope', 'K46- upload-only key: list/urls/params refused 28000 with a download hint; nothing granted, not counted as use', ok,
+    d || coalesce(r ->> 'hint', ''));
+end $$;
+
+-- K47 [scope-] a download-only key can't upload: every upload step is refused
+-- the same way, with a hint naming upload, and nothing is created
+do $$
+declare ok bool := true; d text := ''; r jsonb; v_log uuid;
+begin
+  -- an unfinished upload started with oper's upload key, for finish and fail
+  r := tests_keys.begin_upload(tests_keys.key('up_oper'), tests_keys.fid('ac5'), 'k47.bin', tests_keys.sum('k47'), 10);
+  v_log := (r ->> 'log_id')::uuid;
+  foreach r in array array[
+      tests_keys.known(tests_keys.key('dl_oper'), array[tests_keys.sum('k47b')]),
+      tests_keys.begin_upload(tests_keys.key('dl_oper'), tests_keys.fid('ac1'), 'k47b.bin', tests_keys.sum('k47b'), 10),
+      tests_keys.finish(tests_keys.key('dl_oper'), v_log),
+      tests_keys.fail(tests_keys.key('dl_oper'), v_log, 'x')] loop
+    ok := ok and r ->> 'sqlstate' = '28000' and r ->> 'message' = 'upload key not accepted'
+             and r ->> 'hint' like 'This key can''t upload logs (its scopes: download)%';
+    d := d || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
+  end loop;
+  ok := ok and v_log is not null
+           and not exists (select 1 from public.flight_logs where checksum = tests_keys.sum('k47b'))
+           and (select status::text from public.flight_logs where id = v_log) = 'uploading';
+  perform tests_keys.record('scope', 'K47- download-only key: known/begin/finish/fail refused 28000 with an upload hint; nothing created', ok,
+    d || coalesce(r ->> 'hint', ''));
+end $$;
+
+-- K48 [scope+] a key with both scopes uploads and downloads
+do $$
+declare ok bool; r1 jsonb; r2 jsonb;
+begin
+  r1 := tests_keys.begin_upload(tests_keys.key('both'), tests_keys.fid('ac5'), 'k48.bin', tests_keys.sum('k48'), 10);
+  r2 := tests_keys.list_logs(tests_keys.key('both'), '{"flights": ["00000000-0000-4000-8000-000000000000"]}');
+  ok := r1 ? 'log_id' and r2 -> 'logs' = '[]'::jsonb;
+  perform tests_keys.record('scope', 'K48+ a key with upload and download does both', ok,
+    coalesce(r1 ->> 'sqlstate', 'begin ok') || ' ' || coalesce(r2 ->> 'sqlstate', 'list ok'));
+end $$;
+
+-- K49 [check+] the caller is back after every download function, done or
+-- refused, and a call batched after one runs as the caller (as K12/K12b)
+do $$
+declare ok bool := true; d text := ''; u uuid; batched jsonb;
+begin
+  perform tests_keys.impersonate(tests_keys.fid('julius'));
+  perform public.key_list_logs(tests_keys.key('dl_oper'), '{}');
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || 'list->' || coalesce(u::text, 'NULL');
+  perform public.key_download_urls(tests_keys.key('dl_oper'), array[gen_random_uuid()], 'raw');
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' urls->' || coalesce(u::text, 'NULL');
+  perform public.key_log_params(tests_keys.key('dl_oper'), array[gen_random_uuid()]);
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' params->' || coalesce(u::text, 'NULL');
+  begin
+    perform public.key_download_urls(tests_keys.key('dl_oper'), array[gen_random_uuid()], 'gps');
+  exception when others then null;
+  end;
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' refused urls->' || coalesce(u::text, 'NULL');
+  begin
+    perform public.key_list_logs(tests_keys.key('up_oper'), '{}');
+  exception when others then null;
+  end;
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' refused list->' || coalesce(u::text, 'NULL');
+  perform public.key_list_logs(tests_keys.key('dl_oper'), '{}');
+  batched := public.create_upload_key('kt batched2', null, '{download}');
+  perform tests_keys.unimpersonate();
+  ok := ok and (select user_id from public.upload_keys where id = (batched ->> 'id')::uuid) = tests_keys.fid('julius');
+  perform tests_keys.impersonate_anon();
+  perform public.key_list_logs(tests_keys.key('dl_oper'), '{}');
+  u := auth.uid(); ok := ok and u is null; d := d || ' anon->' || coalesce(u::text, 'NULL');
+  perform tests_keys.unimpersonate();
+  perform tests_keys.record('check', 'K49+ caller back after key_list_logs / key_download_urls / key_log_params, done or refused; batched call is the caller''s', ok, d);
+end $$;
+
+-- =============================================================================
+-- Download fixtures (as postgres): nine logs on two aircraft, each a case of
+-- who may read what
+--   log flight aircraft  made by  pilot  private uploaded by  status   raw  GPS-stripped
+--   ld1 fd1    acd1      thomas   -      yes     thomas       parsed   yes  yes
+--   ld2 fd2    acd1      thomas   -      no      thomas       parsed   yes  yes
+--   ld3 fd3    acd1      oper     -      yes     oper         parsed   yes  yes
+--   ld4 fd4    acd2      thomas   oper   yes     thomas       parsed   yes  yes
+--   ld5 fd5    acd2      thomas   -      yes     oper         parsed   yes  yes
+--   ld6 fd5    acd2      thomas   -      yes     julius       parsed   yes  yes
+--   ld7 fd6    acd2      julius   -      yes     julius       parsing  yes  no
+--   ld8 fd7    acd1      thomas   -      no      thomas       parsed   yes  no (path null)
+--   ld9 fd8    acd1      oper     -      yes     oper         error    no   no
+-- fd7 has no start time (it sorts by when it was made: now, the newest).
+-- ld6 is the narrow case: oper uploaded ld5 on the same private flight, so
+-- app.can_view_raw_gps(fd5) is true for oper, but storage lets oper read
+-- only the raw log oper uploaded.
+-- =============================================================================
+insert into public.sites (id, name, created_by)
+values (tests_keys.fid('site'), 'Key matrix site', tests_keys.fid('thomas'));
+
+insert into public.aircraft (id, serial, name, type_id, status, created_by)
+values
+  (tests_keys.fid('acd1'), 'KEY-ACD1', 'Download test 1', tests_keys.fid('quiver'), 'active', tests_keys.fid('thomas')),
+  (tests_keys.fid('acd2'), 'KEY-ACD2', null, (select id from public.aircraft_types where name = 'Caribou'),
+   'maintenance', tests_keys.fid('thomas'));
+
+insert into public.flights (id, aircraft_id, title, notes, created_by, pilot_id, site_id, gps_private, started_at)
+select tests_keys.fid(fl), tests_keys.fid(ac), 'dl ' || right(fl, 1), notes, tests_keys.fid(made),
+       tests_keys.fid(pilot), case when site then tests_keys.fid('site') end, priv, started::timestamptz
+  from (values
+    ('fd1', 'acd1', null,    'thomas', null,   false, true,  '2026-12-01 10:00Z'),
+    ('fd2', 'acd1', 'gusty', 'thomas', null,   true,  false, '2026-12-02 10:00Z'),
+    ('fd3', 'acd1', null,    'oper',   null,   false, true,  '2026-12-03 10:00Z'),
+    ('fd4', 'acd2', null,    'thomas', 'oper', false, true,  '2026-12-04 10:00Z'),
+    ('fd5', 'acd2', null,    'thomas', null,   false, true,  '2026-12-05 10:00Z'),
+    ('fd6', 'acd2', null,    'julius', null,   false, true,  '2026-12-06 10:00Z'),
+    ('fd7', 'acd1', null,    'thomas', null,   false, false, null),
+    ('fd8', 'acd1', null,    'oper',   null,   false, true,  '2026-11-20 10:00Z')
+  ) v(fl, ac, notes, made, pilot, site, priv, started);
+
+insert into public.flight_logs (id, flight_id, object_path, sanitized_path, checksum, size_bytes,
+                                uploaded_by, uploaded_at, status, fc_uid, fc_board)
+select tests_keys.fid('ld' || n), tests_keys.fid(fl),
+       tests_keys.fid(fl) || '/' || left(tests_keys.sum('dl' || n), 12) || '_0000000' || n || '.BIN',
+       case when san then tests_keys.fid(fl) || '/' || left(tests_keys.sum('dl' || n), 12) || '_0000000' || n || '.BIN' end,
+       tests_keys.sum('dl' || n), 1000 * n, tests_keys.fid(up), up_at::timestamptz,
+       st::public.flight_log_status, fc, case when fc is not null then 'Pixhawk6C' end
+  from (values
+    (1, 'fd1', true,  'thomas', '2026-12-01 12:00Z', 'parsed',  'DDDD0001 DDDD0001 DDDD0001'),
+    (2, 'fd2', true,  'thomas', '2026-12-02 12:00Z', 'parsed',  'DDDD0001 DDDD0001 DDDD0001'),
+    (3, 'fd3', true,  'oper',   '2026-12-03 12:00Z', 'parsed',  'DDDD0001 DDDD0001 DDDD0001'),
+    (4, 'fd4', true,  'thomas', '2026-12-04 12:00Z', 'parsed',  'DDDD0002 DDDD0002 DDDD0002'),
+    (5, 'fd5', true,  'oper',   '2026-12-05 12:00Z', 'parsed',  'DDDD0002 DDDD0002 DDDD0002'),
+    (6, 'fd5', true,  'julius', '2026-12-05 12:30Z', 'parsed',  'DDDD0002 DDDD0002 DDDD0002'),
+    (7, 'fd6', false, 'julius', '2026-12-06 12:00Z', 'parsing', null),
+    (8, 'fd7', false, 'thomas', '2026-12-08 12:00Z', 'parsed',  'DDDD0001 DDDD0001 DDDD0001'),
+    (9, 'fd8', false, 'oper',   '2026-11-20 12:00Z', 'error',   null)
+  ) v(n, fl, san, up, up_at, st, fc);
+
+-- raw objects (a byte more than size_bytes, so a size from storage shows),
+-- GPS-stripped copies
+select tests_keys.put_obj('flight-logs', fl.object_path, fl.size_bytes + 1)
+  from public.flight_logs fl where fl.id in (select id from tests_keys.f where k in ('ld1','ld2','ld3','ld4','ld5','ld6','ld7','ld8'));
+select tests_keys.put_obj('flight-logs-sanitized', fl.sanitized_path, fl.size_bytes * 9 / 10)
+  from public.flight_logs fl where fl.id in (select id from tests_keys.f where k like 'ld%') and fl.sanitized_path is not null;
+
+insert into public.flight_log_summary (log_id, duration_s, battery, health)
+values (tests_keys.fid('ld2'), 61.5, '{"mah_used": 1200.5, "volt_min": 22.1, "sag_v": 1.2, "cells": 6, "volt_start": 25.1}',
+        '{"score": 88, "grade": "B", "checks": []}');
+insert into public.param_snapshots (log_id, params)
+values (tests_keys.fid('ld2'), '{"ATC_RAT_RLL_P": 0.135, "INS_GYRO_FILTER": 20}'),
+       (tests_keys.fid('ld4'), '{"ATC_RAT_RLL_P": 0.12}');
+
+-- =============================================================================
+-- list — key_list_logs
+-- =============================================================================
+
+-- K50 [list+] parsed logs by default, newest flight first (no start time:
+-- when the flight was made)
+do $$
+declare ok bool; r jsonb;
+begin
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}');
+  ok := tests_keys.labels(r) = 'ld8,ld6,ld5,ld4,ld3,ld2,ld1' and jsonb_typeof(r -> 'next_cursor') = 'null';
+  perform tests_keys.record('list', 'K50+ default: parsed logs only, newest flight first, no next page', ok,
+    tests_keys.labels(r) || ' ' || coalesce(r ->> 'sqlstate', '') || coalesce(r ->> 'message', ''));
+end $$;
+
+-- K51 [list+] what each log says, and nothing else (no object paths, no tokens)
+do $$
+declare ok bool; r jsonb; e jsonb; e4 jsonb; keys text[];
+begin
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}');
+  e := (select x from jsonb_array_elements(r -> 'logs') x where x ->> 'log_id' = tests_keys.fid('ld2')::text);
+  e4 := (select x from jsonb_array_elements(r -> 'logs') x where x ->> 'log_id' = tests_keys.fid('ld4')::text);
+  keys := array(select k from jsonb_object_keys(e) k order by k);
+  ok := e -> 'aircraft' = jsonb_build_object('id', tests_keys.fid('acd1'), 'serial', 'KEY-ACD1',
+                                            'name', 'Download test 1', 'type', 'Quiver', 'status', 'active')
+        and e4 -> 'aircraft' ->> 'type' = 'Caribou' and e4 -> 'aircraft' ->> 'status' = 'maintenance'
+        and e ->> 'flight_id' = tests_keys.fid('fd2')::text
+        and (e ->> 'started_at')::timestamptz = '2026-12-02 10:00Z'
+        and (e ->> 'uploaded_at')::timestamptz = '2026-12-02 12:00Z'
+        and e ->> 'title' = 'dl 2' and e ->> 'notes' = 'gusty'
+        and jsonb_typeof(e -> 'pilot') = 'null' and e4 ->> 'pilot' = 'Operator Test'
+        and e ->> 'site' = 'Key matrix site'
+        and (e ->> 'duration_s')::numeric = 61.5
+        and e -> 'battery' = '{"mah_used": 1200.5, "volt_min": 22.1, "sag_v": 1.2}'
+        and (e ->> 'health_score')::numeric = 88
+        and jsonb_typeof(e4 -> 'battery') = 'null' and jsonb_typeof(e4 -> 'health_score') = 'null'
+        and e ->> 'fc_uid' = 'DDDD0001 DDDD0001 DDDD0001' and e ->> 'fc_board' = 'Pixhawk6C'
+        and e ->> 'file_name' = '00000002.BIN' and e ->> 'status' = 'parsed'
+        and (e ->> 'gps_private')::bool = false
+        and (e ->> 'raw_size')::bigint = 2001 and e ->> 'raw_sha256' = tests_keys.sum('dl2')
+        and (e ->> 'sanitized')::bool and (e ->> 'sanitized_size')::bigint = 1800
+        and (e ->> 'can_raw')::bool
+        and keys = '{aircraft,battery,can_raw,duration_s,fc_board,fc_uid,file_name,flight_id,gps_private,health_score,log_id,notes,pilot,raw_sha256,raw_size,sanitized,sanitized_size,site,started_at,status,title,uploaded_at}'
+        and r::text !~ '(token|object_path|sanitized_path|/storage/)';
+  perform tests_keys.record('list', 'K51+ per log: flight, aircraft, pilot, site, summary basics, FC, file, sizes, sha256, can_raw; no paths', ok,
+    coalesce(e::text, r::text));
+end $$;
+
+-- K52 [list+] every filter, alone and together
+do $$
+declare ok bool := true; d text := ''; f jsonb; want text; got text;
+begin
+  for f, want in
+    select x.f::jsonb, x.want from (values
+      ('{"aircraft": "ae000000-0000-4000-8000-0000000000d1"}', 'ld8,ld3,ld2,ld1'),
+      ('{"aircraft": ["key-acd2"]}', 'ld6,ld5,ld4'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "types": "caribou"}', 'ld6,ld5,ld4'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "started_from": "2026-12-03T00:00:00Z", "started_to": "2026-12-05T00:00:00Z"}', 'ld4,ld3'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "started_from": "2026-12-04T04:00:00-06:00"}', 'ld6,ld5,ld4'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "uploaded_since": "2026-12-05T12:15:00Z"}', 'ld8,ld6'),
+      ('{"fc_uid": " dddd0002  DDDD0002 dddd0002 "}', 'ld6,ld5,ld4'),
+      ('{"fc_uid": ["DDDD0001 DDDD0001 DDDD0001"], "started_to": "2026-12-02T23:00:00Z"}', 'ld2,ld1'),
+      ('{"flights": ["fd000000-0000-4000-8000-000000000005"]}', 'ld6,ld5'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "status": "any"}', 'ld8,ld7,ld6,ld5,ld4,ld3,ld2,ld1,ld9'),
+      ('{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "status": ["parsing", "error"]}', 'ld7,ld9'),
+      ('{"aircraft": "KEY-ACD1", "types": "Caribou"}', '')
+    ) x(f, want)
+  loop
+    got := tests_keys.labels(tests_keys.list_logs(tests_keys.key('dl_oper'), f, null, 500));
+    if got is distinct from want then
+      ok := false; d := d || f::text || ' -> ' || got || ' (want ' || want || '); ';
+    end if;
+  end loop;
+  perform tests_keys.record('list', 'K52+ filters: aircraft (id, serial any case), types, start window, uploaded_since, fc_uid (normalized), flights, status', ok, d);
+end $$;
+
+-- K53 [list+] keyset paging: every log once, in order, then no cursor
+do $$
+declare ok bool; r jsonb; c text; pages text := ''; i int := 0; r6 jsonb; r7 jsonb;
+begin
+  loop
+    r := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}', c, 2);
+    pages := pages || '|' || tests_keys.labels(r);
+    c := r ->> 'next_cursor';
+    i := i + 1;
+    exit when c is null or i > 10;
+  end loop;
+  r6 := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}', null, 6);
+  r7 := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}', null, 7);
+  ok := pages = '|ld8,ld6|ld5,ld4|ld3,ld2|ld1'
+        and jsonb_typeof(r6 -> 'next_cursor') = 'string' and jsonb_typeof(r7 -> 'next_cursor') = 'null'
+        and tests_keys.labels(tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"]}',
+                                                   r6 ->> 'next_cursor', 6)) = 'ld1';
+  perform tests_keys.record('list', 'K53+ cursor paging (2 a page; 6 leaves a cursor, 7 of 7 none)', ok, pages);
+end $$;
+
+-- K54 [list-] malformed requests are refused (22023), never an empty page
+do $$
+declare ok bool := true; d text := ''; f jsonb; lim int; cur text; r jsonb;
+begin
+  for f, cur, lim in
+    select x.f::jsonb, x.cur, x.lim from (values
+      ('{"aircraf": "KEY-ACD1"}', null, 100),
+      ('{"aircraft": "NOPE-1"}', null, 100),
+      ('{"aircraft": ["KEY-ACD1", "NOPE-2"]}', null, 100),
+      ('{"types": "Zeppelin"}', null, 100),
+      ('{"started_from": "last tuesday"}', null, 100),
+      ('{"uploaded_since": 5}', null, 100),
+      ('{"fc_uid": "003D004A"}', null, 100),
+      ('{"flights": ["fd5"]}', null, 100),
+      ('{"status": "done"}', null, 100),
+      ('{"aircraft": []}', null, 100),
+      ('{"aircraft": [1]}', null, 100),
+      ('[]', null, 100),
+      ('"x"', null, 100),
+      ('{}', null, 0),
+      ('{}', null, 501),
+      ('{}', 'garbage', 100),
+      ('{}', 'bm90LWEtY3Vyc29y', 100)
+    ) x(f, cur, lim)
+  loop
+    r := tests_keys.list_logs(tests_keys.key('dl_oper'), f, cur, lim);
+    if r ->> 'sqlstate' is distinct from '22023' then
+      ok := false; d := d || f::text || '/' || coalesce(cur, '') || '/' || lim || ' -> ' || left(r::text, 80) || '; ';
+    end if;
+  end loop;
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraft": "NOPE-1"}');
+  ok := ok and r ->> 'message' = 'no aircraft NOPE-1';
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), '{"aircraf": "x"}');
+  ok := ok and r ->> 'message' like 'no filter called aircraf:%';
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), null, null, null);
+  ok := ok and r ? 'logs';
+  perform tests_keys.record('list', 'K54- unknown filter/aircraft/type, bad time/FC/id/status/list/limit/cursor: 22023 (null filter = none)', ok, d);
+end $$;
+
+-- K55 [list] a key lists what its owner sees signed in, and says can_raw
+-- exactly where storage would let its owner read the raw object
+do $$
+declare ok bool := true; d text := ''; who text; r jsonb; k_ids text; k_raw text; s_ids text; s_raw text;
+begin
+  foreach who in array array['oper', 'julius', 'thomas'] loop
+    r := tests_keys.list_logs(tests_keys.key('dl_' || who), '{"aircraft": ["KEY-ACD1", "KEY-ACD2"], "status": "any"}', null, 500);
+    select string_agg(x ->> 'log_id', ',' order by x ->> 'log_id'),
+           string_agg(x ->> 'log_id', ',' order by x ->> 'log_id')
+             filter (where (x ->> 'can_raw')::bool and x ->> 'raw_size' is not null)
+      into k_ids, k_raw
+      from jsonb_array_elements(r -> 'logs') x;
+    perform tests_keys.impersonate(tests_keys.fid(who));
+    select string_agg(fl.id::text, ',' order by fl.id::text) into s_ids
+      from public.flight_logs fl join public.flights f on f.id = fl.flight_id
+     where f.aircraft_id in (tests_keys.fid('acd1'), tests_keys.fid('acd2'));
+    select string_agg(fl.id::text, ',' order by fl.id::text) into s_raw
+      from public.flight_logs fl
+      join storage.objects o on o.bucket_id = 'flight-logs' and o.name = fl.object_path
+      join public.flights f on f.id = fl.flight_id
+     where f.aircraft_id in (tests_keys.fid('acd1'), tests_keys.fid('acd2'));
+    perform tests_keys.unimpersonate();
+    if k_ids is distinct from s_ids or k_raw is distinct from s_raw then
+      ok := false;
+    end if;
+    d := d || who || ': ' || (select count(*) from unnest(string_to_array(k_ids, ','))) || ' logs, raw '
+           || coalesce((select string_agg(f.k, ',' order by f.k) from tests_keys.f f
+                         where f.id::text = any (string_to_array(k_raw, ','))), '-')
+           || case when k_raw is distinct from s_raw then ' (storage: ' || coalesce(s_raw, '-') || ')' else '' end || '; ';
+  end loop;
+  ok := ok and d like 'oper: 9 logs, raw ld2,ld3,ld4,ld5,ld8;%'
+           and d like '%julius: 9 logs, raw ld2,ld6,ld7,ld8;%'
+           and d like '%thomas: 9 logs, raw ld1,ld2,ld3,ld4,ld5,ld6,ld7,ld8;%';
+  perform tests_keys.record('list', 'K55 the list = what RLS shows the owner; can_raw = the raw objects storage lets the owner read', ok, d);
+end $$;
+
+-- =============================================================================
+-- urls — key_download_urls
+-- =============================================================================
+
+-- K56 [urls+] a member's key gets the GPS-stripped copy of everyone's parsed
+-- logs, and says why for the rest
+do $$
+declare ok bool; r jsonb; e jsonb; v_ids uuid[];
+begin
+  v_ids := array(select tests_keys.fid('ld' || i) from generate_series(1, 9) i);
+  r := tests_keys.urls(tests_keys.key('dl_oper'), v_ids, 'sanitized');
+  e := (select x from jsonb_array_elements(r -> 'logs') x where x ->> 'log_id' = tests_keys.fid('ld1')::text);
+  ok := tests_keys.outcomes(r) = 'ld1=ok,ld2=ok,ld3=ok,ld4=ok,ld5=ok,ld6=ok,ld7=not_parsed,ld8=no_sanitized_copy,ld9=not_parsed'
+        and r ->> 'variant' = 'sanitized'
+        and e ->> 'path' like '/storage/v1/object/sign/flight-logs-sanitized/' || tests_keys.fid('fd1') || '/'
+                              || left(tests_keys.sum('dl1'), 12) || '_00000001.BIN?token=eyJ%'
+        and (e ->> 'size')::bigint = 900 and jsonb_typeof(e -> 'sha256') = 'null'
+        and (e ->> 'expires_in')::int = 600
+        and (e ->> 'expires_at')::timestamptz between now() + interval '599 seconds' and now() + interval '601 seconds'
+        and e ->> 'file_name' = '00000001.BIN' and e ->> 'flight_id' = tests_keys.fid('fd1')::text
+        and e ->> 'variant' = 'sanitized'
+        and (select x ->> 'message' from jsonb_array_elements(r -> 'logs') x
+              where x ->> 'log_id' = tests_keys.fid('ld7')::text) = 'no GPS-stripped copy yet: the log is parsing, not parsed';
+  perform tests_keys.record('urls', 'K56+ member key, GPS-stripped: everyone''s parsed logs; not_parsed / no_sanitized_copy for the rest', ok,
+    tests_keys.outcomes(r) || ' ' || coalesce(e::text, r::text));
+end $$;
+
+-- K57 [urls+] raw: a member's key only where the member may read raw (flight
+-- not private, or theirs: made, piloted, or this log uploaded by them); an
+-- admin's everywhere; with the sha256 to check the bytes against
+do $$
+declare ok bool; ro jsonb; rj jsonb; rt jsonb; e jsonb; v_ids uuid[];
+begin
+  v_ids := array(select tests_keys.fid('ld' || i) from generate_series(1, 9) i);
+  ro := tests_keys.urls(tests_keys.key('dl_oper'), v_ids, 'raw');
+  rj := tests_keys.urls(tests_keys.key('dl_julius'), v_ids, 'raw');
+  rt := tests_keys.urls(tests_keys.key('dl_thomas'), v_ids, 'raw');
+  e := (select x from jsonb_array_elements(ro -> 'logs') x where x ->> 'log_id' = tests_keys.fid('ld3')::text);
+  ok := tests_keys.outcomes(ro) = 'ld1=no_raw_access,ld2=ok,ld3=ok,ld4=ok,ld5=ok,ld6=no_raw_access,ld7=no_raw_access,ld8=ok,ld9=not_in_storage'
+        and tests_keys.outcomes(rj) = 'ld1=no_raw_access,ld2=ok,ld3=no_raw_access,ld4=no_raw_access,ld5=no_raw_access,ld6=ok,ld7=ok,ld8=ok,ld9=no_raw_access'
+        and tests_keys.outcomes(rt) = 'ld1=ok,ld2=ok,ld3=ok,ld4=ok,ld5=ok,ld6=ok,ld7=ok,ld8=ok,ld9=not_in_storage'
+        and e ->> 'path' like '/storage/v1/object/sign/flight-logs/' || tests_keys.fid('fd3') || '/'
+                              || left(tests_keys.sum('dl3'), 12) || '_00000003.BIN?token=eyJ%'
+        and e ->> 'sha256' = tests_keys.sum('dl3') and (e ->> 'size')::bigint = 3001 and e ->> 'variant' = 'raw';
+  perform tests_keys.record('urls', 'K57+ raw: member only non-private and own (made/piloted/uploaded this log), admin everywhere, sha256 given', ok,
+    'oper ' || tests_keys.outcomes(ro) || ' | julius ' || tests_keys.outcomes(rj) || ' | thomas ' || tests_keys.outcomes(rt));
+end $$;
+
+-- K58 [urls] every URL given is recorded: key, owner, log, flight, variant,
+-- when, and when it expires; nothing for the refusals
+do $$
+declare ok bool; d text;
+begin
+  select string_agg(format('%s:%s:%s', u.slot, g.variant, f.k), ',' order by u.slot, g.variant, f.k)
+    into d
+    from public.key_download_grants g
+    join tests_keys.k u on u.id = g.key_id
+    join tests_keys.f f on f.id = g.log_id
+   where u.slot in ('dl_oper', 'dl_julius', 'dl_thomas');
+  ok := d = 'dl_julius:raw:ld2,dl_julius:raw:ld6,dl_julius:raw:ld7,dl_julius:raw:ld8,'
+          || 'dl_oper:raw:ld2,dl_oper:raw:ld3,dl_oper:raw:ld4,dl_oper:raw:ld5,dl_oper:raw:ld8,'
+          || 'dl_oper:sanitized:ld1,dl_oper:sanitized:ld2,dl_oper:sanitized:ld3,dl_oper:sanitized:ld4,'
+          || 'dl_oper:sanitized:ld5,dl_oper:sanitized:ld6,'
+          || 'dl_thomas:raw:ld1,dl_thomas:raw:ld2,dl_thomas:raw:ld3,dl_thomas:raw:ld4,dl_thomas:raw:ld5,'
+          || 'dl_thomas:raw:ld6,dl_thomas:raw:ld7,dl_thomas:raw:ld8'
+        and not exists (
+          select 1 from public.key_download_grants g join tests_keys.k u on u.id = g.key_id
+            join public.upload_keys uk on uk.id = g.key_id
+            join public.flight_logs fl on fl.id = g.log_id
+           where u.slot in ('dl_oper', 'dl_julius', 'dl_thomas')
+             and (g.user_id <> uk.user_id or g.flight_id <> fl.flight_id
+                  -- the token's exp: whole seconds, 600 after its iat
+                  or extract(epoch from g.expires_at - g.granted_at) not between 599 and 600
+                  or g.granted_at < now() - interval '10 minutes'));
+  perform tests_keys.record('urls', 'K58 one grant per URL given (key, owner, log, flight, variant, 10 min), none for refusals', ok, d);
+end $$;
+
+-- K59 [urls] the token: HS256 with the project secret over exactly
+-- {url: '<bucket>/<path>', scope: 'download', iat, exp}, 10 minutes; no user
+-- in it. Paths are percent-encoded in the URL, and the token keeps the name
+do $$
+declare ok bool; r jsonb; e jsonb; tok text; claims jsonb; v_path text;
+begin
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[tests_keys.fid('ld2')], 'raw');
+  e := r -> 'logs' -> 0;
+  tok := split_part(e ->> 'path', '?token=', 2);
+  claims := tests_keys.jwt_part(tok, 2);
+  v_path := (select object_path from public.flight_logs where id = tests_keys.fid('ld2'));
+  ok := tests_keys.jwt_signed(tok)
+        and tests_keys.jwt_part(tok, 1) = '{"alg": "HS256", "typ": "JWT"}'
+        and (select array_agg(k order by k) from jsonb_object_keys(claims) k) = '{exp,iat,scope,url}'
+        and claims ->> 'url' = 'flight-logs/' || v_path
+        and claims ->> 'scope' = 'download'
+        and (claims ->> 'exp')::bigint - (claims ->> 'iat')::bigint = 600
+        and abs((claims ->> 'iat')::bigint - extract(epoch from now())) < 2
+        and e ->> 'path' = '/storage/v1/object/sign/flight-logs/' || v_path || '?token=' || tok
+        and app.url_path('a b/ü+%?#&=.BIN') = 'a%20b/%C3%BC%2B%25%3F%23%26%3D.BIN'
+        and app.url_path('9f1c/0a1b2c3d4e5f_00000021.BIN') = '9f1c/0a1b2c3d4e5f_00000021.BIN'
+        and app.url_path('') = ''
+        and app.log_file_name('9f1c/0a1b2c3d4e5f_00000021.BIN') = '00000021.BIN'
+        and app.log_file_name('legacy/import/flight 7.bin') = 'flight 7.bin';
+  perform tests_keys.record('urls', 'K59 token = HS256 {url, scope download, iat, exp +600}; path percent-encoded; file names', ok,
+    coalesce(claims::text, r::text));
+end $$;
+
+-- K60 [urls-] refusals create nothing: no download scope, a bad variant, no
+-- ids, too many, a null id; unknown ids get 'unknown' and no grant; the same
+-- id twice is one URL
+do $$
+declare ok bool := true; d text := ''; r jsonb; n0 int; v_101 uuid[];
+begin
+  n0 := (select count(*) from public.key_download_grants);
+  v_101 := array(select tests_keys.fid('ld2') from generate_series(1, 101));
+  r := tests_keys.urls(tests_keys.key('up_oper'), array[tests_keys.fid('ld2')], 'raw');
+  ok := ok and r ->> 'sqlstate' = '28000'; d := d || 'upload key ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[tests_keys.fid('ld2')], 'gps');
+  ok := ok and r ->> 'sqlstate' = '22023'; d := d || ', gps ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[tests_keys.fid('ld2')], null);
+  ok := ok and r ->> 'sqlstate' = '22023'; d := d || ', null variant ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), v_101, 'raw');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'ask for 1 to 100 logs at a time';
+  d := d || ', 101 ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), '{}', 'raw');
+  ok := ok and r ->> 'sqlstate' = '22023'; d := d || ', none ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), null, 'raw');
+  ok := ok and r ->> 'sqlstate' = '22023'; d := d || ', null ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[tests_keys.fid('ld2'), null], 'raw');
+  ok := ok and r ->> 'sqlstate' = '22023'; d := d || ', a null ' || coalesce(r ->> 'sqlstate', 'OK');
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[gen_random_uuid(), gen_random_uuid()], 'raw');
+  ok := ok and tests_keys.outcomes(r) = 'other=unknown,other=unknown'; d := d || ', unknown ' || tests_keys.outcomes(r);
+  r := tests_keys.urls('aft_' || repeat('x', 43), array[tests_keys.fid('ld2')], 'raw');
+  ok := ok and r ->> 'sqlstate' = '28000' and r ->> 'hint' like 'It may be mistyped%'; d := d || ', bad key ' || coalesce(r ->> 'sqlstate', 'OK');
+  ok := ok and (select count(*) from public.key_download_grants) = n0;
+  r := tests_keys.urls(tests_keys.key('dl_oper'), array[tests_keys.fid('ld2'), tests_keys.fid('ld2'), tests_keys.fid('ld3')], 'raw');
+  ok := ok and tests_keys.outcomes(r) = 'ld2=ok,ld3=ok' and (select count(*) from public.key_download_grants) = n0 + 2;
+  d := d || ', twice ' || tests_keys.outcomes(r);
+  perform tests_keys.record('urls', 'K60- no scope 28000; bad variant/none/101/null ids 22023; unknown ids no grant; duplicates once', ok, d);
+end $$;
+
+-- =============================================================================
+-- params — key_log_params
+-- =============================================================================
+
+-- K61 [params] parameter snapshots per log, in the order asked; the rest say why
+do $$
+declare ok bool; r jsonb; r101 jsonb; rup jsonb; v_unknown uuid := gen_random_uuid();
+begin
+  r := tests_keys.params(tests_keys.key('dl_oper'),
+                         array[tests_keys.fid('ld4'), tests_keys.fid('ld7'), v_unknown, tests_keys.fid('ld2')]);
+  r101 := tests_keys.params(tests_keys.key('dl_oper'), array(select tests_keys.fid('ld2') from generate_series(1, 101)));
+  rup := tests_keys.params(tests_keys.key('up_oper'), array[tests_keys.fid('ld2')]);
+  ok := tests_keys.outcomes(r) = 'ld4=ok,ld7=no_params,other=unknown,ld2=ok'
+        and r -> 'logs' -> 0 -> 'params' = '{"ATC_RAT_RLL_P": 0.12}'
+        and r -> 'logs' -> 3 -> 'params' = '{"ATC_RAT_RLL_P": 0.135, "INS_GYRO_FILTER": 20}'
+        and r -> 'logs' -> 1 ->> 'message' = 'no parameters read from it (the log is parsing)'
+        and r101 ->> 'sqlstate' = '22023' and rup ->> 'sqlstate' = '28000';
+  perform tests_keys.record('params', 'K61 key_log_params: snapshots in order; no_params / unknown; 101 ids 22023; upload key 28000', ok,
+    tests_keys.outcomes(r) || ' ' || coalesce(r101 ->> 'sqlstate', 'OK') || ' ' || coalesce(rup ->> 'sqlstate', 'OK'));
+end $$;
+
+-- =============================================================================
+-- trail — key_download_grants
+-- =============================================================================
+
+-- K62 [trail] owners read their own grants, admins everyone's, anon nothing
+do $$
+declare ok bool; n_oper int; n_jul int; n_all int; s_oper int; s_jul int; s_thomas int; anon_state text;
+begin
+  select count(*) filter (where user_id = tests_keys.fid('oper')),
+         count(*) filter (where user_id = tests_keys.fid('julius')), count(*)
+    into n_oper, n_jul, n_all from public.key_download_grants;
+  perform tests_keys.impersonate(tests_keys.fid('oper'));
+  s_oper := (select count(*) from public.key_download_grants);
+  perform tests_keys.unimpersonate();
+  perform tests_keys.impersonate(tests_keys.fid('julius'));
+  s_jul := (select count(*) from public.key_download_grants);
+  perform tests_keys.unimpersonate();
+  perform tests_keys.impersonate(tests_keys.fid('thomas'));
+  s_thomas := (select count(*) from public.key_download_grants);
+  perform tests_keys.unimpersonate();
+  perform tests_keys.impersonate_anon();
+  begin
+    perform count(*) from public.key_download_grants;
+    anon_state := 'READ';
+  exception when others then anon_state := sqlstate;
+  end;
+  perform tests_keys.unimpersonate();
+  ok := n_oper > 0 and n_jul > 0 and s_oper = n_oper and s_jul = n_jul and s_thomas = n_all
+        and anon_state = '42501';
+  perform tests_keys.record('trail', 'K62 key_download_grants: own rows for owners, all for admins, denied for anon', ok,
+    format('oper %s/%s julius %s/%s admin %s/%s anon %s', s_oper, n_oper, s_jul, n_jul, s_thomas, n_all, anon_state));
+end $$;
+
+-- K63 [trail-] nobody writes the trail but key_download_urls, not even an
+-- admin, and it stays out of the generic audit log
+do $$
+declare ok bool := true; d text := ''; who text; g bigint;
+begin
+  g := (select max(id) from public.key_download_grants);
+  foreach who in array array['oper', 'thomas'] loop
+    perform tests_keys.impersonate(tests_keys.fid(who));
+    begin
+      insert into public.key_download_grants (key_id, user_id, log_id, flight_id, variant, expires_at)
+      values (gen_random_uuid(), tests_keys.fid(who), gen_random_uuid(), gen_random_uuid(), 'raw', now());
+      ok := false; d := d || who || ' INSERTED; ';
+    exception when others then d := d || who || ' insert ' || sqlstate || '; ';
+    end;
+    begin
+      update public.key_download_grants set variant = 'sanitized' where id = g;
+      ok := false; d := d || who || ' UPDATED; ';
+    exception when others then d := d || who || ' update ' || sqlstate || '; ';
+    end;
+    begin
+      delete from public.key_download_grants where id = g;
+      ok := false; d := d || who || ' DELETED; ';
+    exception when others then d := d || who || ' delete ' || sqlstate || '; ';
+    end;
+    perform tests_keys.unimpersonate();
+  end loop;
+  ok := ok and d !~ '(insert|update|delete) [^4]'
+           and exists (select 1 from public.key_download_grants where id = g)
+           and not exists (select 1 from public.audit_log where table_name = 'key_download_grants')
+           and not exists (select 1 from pg_trigger where tgrelid = 'public.key_download_grants'::regclass
+                                                     and not tgisinternal);
+  perform tests_keys.record('trail', 'K63- no client insert/update/delete on key_download_grants (even admin); not in audit_log', ok, d);
 end $$;
 
 -- =============================================================================

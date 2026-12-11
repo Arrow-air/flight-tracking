@@ -1,11 +1,15 @@
-"""A stand-in for the app's API, enough of it for tools/flights_upload.py:
+"""A stand-in for the app's API, enough of it for tools/arrow_flights.py:
 the key_* functions (PostgREST answers and error shapes, after
-supabase/migrations/20261211130000_v26_upload_keys.sql) and storage's tus
-endpoint. It runs on 127.0.0.1 in a thread and records every request, so the
-tests can check what the uploader sent and where (the key only in JSON bodies,
-the storage token only in x-signature headers).
+supabase/migrations/20261211130000_v26_upload_keys.sql and
+20261211150000_v29_download_keys.sql), storage's tus endpoint and its signed
+download links. It runs on 127.0.0.1 in a thread and records every request,
+so the tests can check what the tool sent and where (the key only in JSON
+bodies, the storage token only in x-signature headers, a download link's
+token only in its own GET).
 
 Knobs (attributes, set by a test):
+  scopes             what the key may do (default upload); a call outside
+                     them answers 403 / 28000 with v2.9's hint
   revoked            every key call answers 403 / 28000
   begin_errors       file name -> (HTTP status, PostgREST error body)
   begin_resumed      file names whose begin answers resumed: true
@@ -15,6 +19,14 @@ Knobs (attributes, set by a test):
                      the server took the chunk (the answer is lost)
   patch_refuse       substring of object names whose chunks are refused (400)
   echo_secrets       error bodies repeat the key and the token they got
+Pulling (add_log puts logs on the app):
+  link_expired_once  how many signed GETs answer 400 InvalidJWT (as an
+                     expired link does)
+  get_status_once    list of HTTP statuses the next signed GETs get
+  corrupt            log ids whose files come back with a byte changed
+  invalid_links_once how many signed GETs answer 400 InvalidSignature as if
+                     the token were bad (with echo_secrets, repeating it)
+  list_errors        p_filter keys -> (HTTP status, PostgREST error body)
 """
 import base64
 import hashlib
@@ -54,6 +66,17 @@ class FakeApi:
         self.patch_drop_once = 0
         self.patch_refuse = None
         self.echo_secrets = False
+        self.scopes = ["upload"]
+        self.server_logs = []  # what key_list_logs knows, newest first (add_log)
+        self.blobs = {}  # (bucket, object path) -> bytes
+        self.params = {}  # log id -> parameters
+        self.download_tokens = {}  # token -> 'bucket/path'
+        self.grants = []  # (log id, variant) for every link given
+        self.link_expired_once = 0
+        self.get_status_once = []
+        self.corrupt = set()
+        self.invalid_links_once = 0
+        self.list_errors = {}
         self.server = None
 
     # -- life ------------------------------------------------------------------
@@ -86,6 +109,8 @@ class FakeApi:
                 body = self._body()
                 with api.lock:
                     api.requests.append((self.command, self.path, dict(self.headers), body))
+                if urlsplit(self.path).path.startswith("/storage/v1/object/sign/"):
+                    return api.signed_get(self)  # the link is the authorization, as storage has it
                 if self.headers.get("apikey") != api.anon:
                     return self._send(401, {"message": "Invalid authentication credentials"})
                 path = urlsplit(self.path).path
@@ -125,6 +150,9 @@ class FakeApi:
             message += f" (you sent {args.get('p_key')}; token {next(iter(self.tokens), '')})"
         return h._send(status, {"code": code, "message": message, "details": None, "hint": None})
 
+    UPLOAD_FNS = ("key_known_checksums", "key_begin_upload", "key_finish_upload", "key_fail_upload")
+    DOWNLOAD_FNS = ("key_list_logs", "key_download_urls", "key_log_params")
+
     def rpc(self, h, fn, body):
         try:
             args = json.loads(body or b"{}")
@@ -132,6 +160,11 @@ class FakeApi:
             return h._send(400, {"code": "PGRST102", "message": "Empty or invalid json"})
         if args.get("p_key") != self.key or self.revoked:
             return self._err(h, 403, "28000", "upload key not accepted", args)
+        need = "upload" if fn in self.UPLOAD_FNS else "download" if fn in self.DOWNLOAD_FNS else None
+        if need and need not in self.scopes:
+            return h._send(403, {"code": "28000", "message": "upload key not accepted", "details": None,
+                                 "hint": f"This key can't {need} logs (its scopes: {', '.join(self.scopes)}). "
+                                         f"Make a key with \"{need.title()} logs\" ticked on your profile page."})
         fn_impl = getattr(self, f"rpc_{fn}", None)
         if fn_impl is None:
             return h._send(404, {"code": "PGRST202", "message": f"Could not find the function public.{fn}"})
@@ -141,7 +174,8 @@ class FakeApi:
     def rpc_key_whoami(self, h, args):
         return h._send(200, {
             "owner": {"id": "33333333-3333-3333-3333-333333333333", "name": "Operator Test"},
-            "key": {"id": "k1", "name": "test key", "prefix": self.key[:12], "expires_at": None},
+            "key": {"id": "k1", "name": "test key", "prefix": self.key[:12], "expires_at": None,
+                    "scopes": list(self.scopes)},
             "aircraft": [dict(a, type=QUIVER) for a in self.aircraft],
         })
 
@@ -267,3 +301,149 @@ class FakeApi:
                 h.connection.shutdown(2)
                 return None
             return h._send(204, None, {"Upload-Offset": str(len(up["data"])), "Tus-Resumable": "1.0.0"})
+
+
+    # -- pulling --------------------------------------------------------------------
+    def add_log(self, serial, file_name, started_at, raw=b"", sanitized=None, can_raw=True, status="parsed",
+                aircraft_type=QUIVER, gps_private=True, params=None, fc_uid=None, uploaded_at=None, log_id=None):
+        """A log on the app as key_list_logs describes it, with its bytes in
+        storage. sanitized=None: no GPS-stripped copy. Newest first."""
+        log_id = log_id or str(uuid.uuid4())
+        flight_id = str(uuid.uuid4())
+        path = f"{flight_id}/{hashlib.sha256(raw).hexdigest()[:12]}_{file_name}"
+        self.blobs[("flight-logs", path)] = raw
+        if sanitized is not None:
+            self.blobs[("flight-logs-sanitized", path)] = sanitized
+        if params is not None:
+            self.params[log_id] = params
+        log = {
+            "log_id": log_id, "flight_id": flight_id,
+            "aircraft": {"id": "ac-" + serial, "serial": serial, "name": None, "type": aircraft_type,
+                         "status": "active"},
+            "started_at": started_at, "title": file_name, "notes": None, "pilot": None, "site": None,
+            "duration_s": 61.5, "battery": {"mah_used": 1000, "volt_min": 22.0, "sag_v": 1.1}, "health_score": 90,
+            "fc_uid": fc_uid, "fc_board": "Pixhawk6C" if fc_uid else None, "file_name": file_name,
+            "status": status, "uploaded_at": uploaded_at or started_at, "gps_private": gps_private,
+            "raw_size": len(raw), "raw_sha256": hashlib.sha256(raw).hexdigest(),
+            "sanitized": sanitized is not None, "sanitized_size": len(sanitized) if sanitized is not None else None,
+            "can_raw": can_raw,
+            "_path": path,
+        }
+        self.server_logs.append(log)
+        self.server_logs.sort(key=lambda x: (x["started_at"] or "", x["log_id"]), reverse=True)
+        return log
+
+    def _public(self, log):
+        return {k: v for k, v in log.items() if not k.startswith("_")}
+
+    def rpc_key_list_logs(self, h, args):
+        f = args.get("p_filter") or {}
+        for name, (status, err) in self.list_errors.items():
+            if name in f:
+                return self._err(h, status, err.get("code", "22023"), err["message"], args)
+        limit = args.get("p_limit") or 100
+        if not 1 <= limit <= 500:
+            return self._err(h, 400, "22023", f"p_limit is 1 to 500, not {limit}")
+        as_list = lambda v: None if v is None else (v if isinstance(v, list) else [v])  # noqa: E731
+        statuses = as_list(f.get("status")) or ["parsed"]
+        out = []
+        for log in self.server_logs:
+            a = log["aircraft"]
+            if f.get("aircraft") and not {a["serial"].lower(), a["id"]} & {x.lower() for x in as_list(f["aircraft"])}:
+                continue
+            if f.get("types") and a["type"].lower() not in {x.lower() for x in as_list(f["types"])}:
+                continue
+            if f.get("started_from") and (log["started_at"] or "") < f["started_from"]:
+                continue
+            if f.get("started_to") and not (log["started_at"] and log["started_at"] < f["started_to"]):
+                continue
+            if f.get("flights") and log["flight_id"] not in as_list(f["flights"]):
+                continue
+            if f.get("fc_uid") and log["fc_uid"] not in as_list(f["fc_uid"]):
+                continue
+            if "any" not in statuses and log["status"] not in statuses:
+                continue
+            out.append(self._public(log))
+        start = int(args.get("p_cursor") or 0)
+        page = out[start:start + limit]
+        more = start + limit < len(out)
+        return h._send(200, {"logs": page, "next_cursor": str(start + limit) if more else None})
+
+    def rpc_key_download_urls(self, h, args):
+        variant = args.get("p_variant", "sanitized")
+        ids = args.get("p_log_ids") or []
+        if variant not in ("sanitized", "raw"):
+            return self._err(h, 400, "22023", "p_variant is sanitized (GPS-stripped, the default) or raw")
+        if not 1 <= len(ids) <= 100:
+            return self._err(h, 400, "22023", "ask for 1 to 100 logs at a time")
+        items = []
+        for log_id in dict.fromkeys(ids):
+            log = next((x for x in self.server_logs if x["log_id"] == log_id), None)
+            if log is None:
+                items.append({"log_id": log_id, "error": "unknown", "message": "no log with that id"})
+                continue
+            if variant == "raw" and not log["can_raw"]:
+                items.append({"log_id": log_id, "error": "no_raw_access",
+                              "message": "the flight is GPS-private: its raw log is for admins and the flight's owners"})
+                continue
+            bucket = "flight-logs" if variant == "raw" else "flight-logs-sanitized"
+            blob = self.blobs.get((bucket, log["_path"]))
+            if blob is None:
+                items.append({"log_id": log_id, "error": "not_parsed" if variant == "sanitized" else "not_in_storage",
+                              "message": "not there"})
+                continue
+            token = fake_jwt({"url": f"{bucket}/{log['_path']}", "scope": "download", "n": len(self.download_tokens)})
+            self.download_tokens[token] = f"{bucket}/{log['_path']}"
+            self.grants.append((log_id, variant))
+            items.append({
+                "log_id": log_id, "flight_id": log["flight_id"], "variant": variant, "file_name": log["file_name"],
+                "size": len(blob), "sha256": log["raw_sha256"] if variant == "raw" else None,
+                "path": f"/storage/v1/object/sign/{bucket}/{log['_path']}?token={token}",
+                "expires_in": 600, "expires_at": "2099-01-01T00:00:00+00:00",
+            })
+        return h._send(200, {"variant": variant, "logs": items})
+
+    def rpc_key_log_params(self, h, args):
+        ids = args.get("p_log_ids") or []
+        if not 1 <= len(ids) <= 100:
+            return self._err(h, 400, "22023", "ask for 1 to 100 logs at a time")
+        items = []
+        for log_id in dict.fromkeys(ids):
+            if log_id in self.params:
+                items.append({"log_id": log_id, "params": self.params[log_id]})
+            elif any(x["log_id"] == log_id for x in self.server_logs):
+                items.append({"log_id": log_id, "error": "no_params", "message": "no parameters read from it"})
+            else:
+                items.append({"log_id": log_id, "error": "unknown", "message": "no log with that id"})
+        return h._send(200, {"logs": items})
+
+    # -- storage: signed GET ---------------------------------------------------------
+    def signed_get(self, h):
+        parts = urlsplit(h.path)
+        token = dict(x.split("=", 1) for x in parts.query.split("&") if "=" in x).get("token")
+        with self.lock:
+            url = self.download_tokens.get(token)
+            if self.invalid_links_once:
+                self.invalid_links_once -= 1
+                url = None
+            if url is None or parts.path != "/storage/v1/object/sign/" + url:
+                return h._send(400, {"statusCode": "400", "error": "InvalidSignature",
+                                     "message": f"The signature is invalid (token {token})" if self.echo_secrets
+                                     else "The signature is invalid"})
+            if self.link_expired_once:
+                self.link_expired_once -= 1
+                return h._send(400, {"statusCode": "400", "error": "InvalidJWT",
+                                     "message": '"exp" claim timestamp check failed'})
+            if self.get_status_once:
+                return h._send(self.get_status_once.pop(0), {"message": "try again"})
+            bucket, path = url.split("/", 1)
+            blob = self.blobs[(bucket, path)]
+            log = next(x for x in self.server_logs if x["_path"] == path)
+            if log["log_id"] in self.corrupt:
+                blob = bytes([blob[0] ^ 0xFF]) + blob[1:]
+        h.send_response(200)
+        h.send_header("Content-Type", "application/octet-stream")
+        h.send_header("Content-Length", str(len(blob)))
+        h.end_headers()
+        h.wfile.write(blob)
+        return None
