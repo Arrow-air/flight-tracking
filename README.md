@@ -143,6 +143,61 @@ which no browser can reach from an https page. The app then uses single-request 
 (storage's `FILE_SIZE_LIMIT`, no resume). To check: start an upload of a log over 6 MB and
 look at the `Location` header of the `POST …/upload/resumable` response.
 
+## Upload keys
+
+A card reader or a companion computer uploads logs with its owner's upload key. People
+make keys on their profile page (a name, and 90 days, 1 year or never; the key is shown
+once) and revoke them there; admins see and revoke everyone's on the admin page. Up to
+20 active keys per person.
+
+**What a key can do:** add logs, as its owner, to aircraft its owner can write (any but retired),
+one file at a time. Each log gets a flight the way the upload page makes one (title = the
+file name, no pilot, the owner's GPS-private default) and is recorded as the owner's,
+with the key in `flight_logs.upload_key_id`.
+
+**What it can't:** sign in, change the account, read anything beyond its owner's aircraft
+list and whether given checksums are already uploaded, edit or delete anything, or link
+a flight controller to an aircraft. A log whose flight controller is linked to another
+aircraft is refused; so is one for an aircraft linked to a different flight controller,
+unless the uploader asks for it (`p_allow_mismatch`).
+
+**Why it never signs in:** GoTrue accepts any token signed with the project's JWT secret
+that names a user, whatever its audience, and lets it change the account
+(`PUT /auth/v1/user`), and this database is shared with the Arrow superapp. So a key is
+never traded for a user token. It works only through the `key_*` database functions
+(SECURITY DEFINER; each one upload step done as the owner), and the bytes go to storage
+with an upload token for one file path, good for two hours. That token names no user:
+GoTrue and PostgREST refuse it, and storage refuses it on any other path. Inside a call
+the database acts as the owner (defaults, triggers and permission checks all see them);
+the caller is put back before the call returns, so nothing else in the same request, such
+as a second call batched into one GraphQL request, runs as the owner.
+
+Only a key's sha256 is stored, in a column no client can read; the audit trail records
+keys made and revoked without it. A key stops at once when it's revoked or expires, or
+when its owner is banned or deleted.
+
+For an uploader: every call is `POST /rest/v1/rpc/<function>` with the anon key as
+`apikey` and the key in the JSON body (never in a URL).
+
+| Step | Call | Gives |
+| --- | --- | --- |
+| Who am I | `key_whoami(p_key)` | owner, key, aircraft the owner can write, retired ones left out (with `fc_uid`) |
+| What's already here | `key_known_checksums(p_key, p_checksums)`, up to 1000 sha256 | those on the app, except this key's unfinished uploads |
+| Start | `key_begin_upload(p_key, p_aircraft_id, p_file_name, p_checksum, p_size_bytes, p_started_at, p_fc_uid, p_fc_board, p_session_id, p_title, p_allow_mismatch)` | `flight_id`, `log_id`, `object_path`, `token`, `token_expires_at`, `put_path`, `tus_path`, `resumed`, `object_exists` |
+| Upload | `PUT <put_path>`, or tus to `<tus_path>` with header `x-signature: <token>` and 6 MB chunks | |
+| Finish | `key_finish_upload(p_key, p_log_id)` | the log is queued for the parser |
+| Or give up | `key_fail_upload(p_key, p_log_id, p_error)` | the log says the upload didn't finish |
+
+Starting the same file again with the same key resumes it in the same rows with a fresh
+token (`resumed: true`). Refusals come back as PostgREST errors: `28000` (HTTP 403) the
+key isn't accepted, `22023` (400) a bad argument, `23505` (409) the log is already on the
+app, anything else (400) in words.
+
+Signing needs the JWT secret as `app.settings.jwt_secret`. Production's PostgREST sets it
+in every request (`PGRST_APP_SETTINGS_JWT_SECRET`); a local stack from the Supabase CLI
+has it at database level already. Tests: `tests/keys/run.sh` (SQL matrix, then the HTTP
+end to end on the dev stack).
+
 ## Deployment
 
 Openship project `flight-tracking` (Arrow org) builds `main` on push and serves it at
