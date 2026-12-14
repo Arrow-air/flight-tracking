@@ -94,7 +94,7 @@ it's never on a command line:
 
 ```sh
 API=https://supabase.arrowair.com
-ANON=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzg2MjA1NDM2LCJleHAiOjIxMDE1NjU0MzZ9.UARhm51vyOQ05kS5nOKZMskPs1dE_u4YQrigj8Q4dFc
+ANON=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzk3MjY1MDg5LCJleHAiOjIxMTI2MjUwODl9.t1DhKeAe7kjp3s0TlfjFf3DP3XonzMu45y76BX0AYxU
 rpc() {  # rpc FUNCTION < args.json   (needs jq 1.6+)
   jq -c --rawfile k ~/.config/arrow-flights/key '. + {p_key: ($k | rtrimstr("\n"))}' |
     curl -sS "$API/rest/v1/rpc/$1" -H "apikey: $ANON" -H "Authorization: Bearer $ANON" \
