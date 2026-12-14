@@ -74,13 +74,13 @@ VERSION = "2.0"
 
 # Production. The anon key is the publishable one every browser gets: it's in
 # the web app's bundle on https://flights.arrowair.com (assets/index-*.js, the
-# JWT next to https://supabase.arrowair.com, payload role anon, Dec 11 2026).
+# JWT next to https://supabase.arrowair.com, payload role anon; rotated Dec 14 2026).
 # It only lets a client talk to the API; the key says who's calling.
 DEFAULT_API_URL = "https://supabase.arrowair.com"
 DEFAULT_ANON_KEY = (
-    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
-    ".eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzg2MjA1NDM2LCJleHAiOjIxMDE1NjU0MzZ9"
-    ".UARhm51vyOQ05kS5nOKZMskPs1dE_u4YQrigj8Q4dFc"
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+    "eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIiwiaWF0IjoxNzk3MjY1MDg5LCJleHAiOjIxMTI2MjUwODl9."
+    "t1DhKeAe7kjp3s0TlfjFf3DP3XonzMu45y76BX0AYxU"
 )
 PROFILE_URL = "https://flights.arrowair.com/profile"
 KEY_PATTERN = re.compile(r"aft_[A-Za-z0-9_-]{43}")
