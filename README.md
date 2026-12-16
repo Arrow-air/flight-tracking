@@ -145,11 +145,12 @@ look at the `Location` header of the `POST …/upload/resumable` response.
 
 ## Keys
 
-People and their agents upload and pull logs with keys they make on their profile page:
+People and their agents upload and pull logs, and set a flight's title, notes, tags and pilot,
+with keys they make on their profile page:
 [docs/keys.md](docs/keys.md) is the how-to for people (Mac, Linux, Windows),
 [docs/agents.md](docs/agents.md) the API and CLI for scripts and AI agents (the app serves it
 at `/agents.md`, and `/llms.txt` points to both; `public/agents.md` is a copy a test keeps
-equal). The CLI is `tools/arrow_flights.py` (upload, pull, list, whoami; one file, Python 3.9+,
+equal). The CLI is `tools/arrow_flights.py` (upload, pull, list, edit, whoami; one file, Python 3.9+,
 standard library only); `tools/flights_upload.py` is v2.8's name for its upload, kept as a
 shim that says everything the way v2.8 did. Installers: `tools/flights-upload/`.
 
@@ -163,9 +164,10 @@ the caller's claims are put back before the call returns (on an error the rollba
 so nothing else in the same request, such as a second call batched into one GraphQL request,
 runs as the owner.
 
-- **Scopes** (`upload_keys.scopes`, v2.9): `upload` and/or `download`; keys from before v2.9
-  are `{upload}`. Each function takes only keys with its scope (`app.use_key`); a key without
-  it gets the same refusal as a bad key (28000) with a hint naming the scope.
+- **Scopes** (`upload_keys.scopes`, v2.9; `edit` since v3.0): any mix of `upload`, `download`
+  and `edit`; keys from before v2.9 are `{upload}`, and v3.0 changed no key. Each function
+  takes only keys with its scope (`app.use_key`); a key without it gets the same refusal as a
+  bad key (28000) with a hint naming the scope.
 - **Uploading** (v2.6, `20261211130000_v26_upload_keys.sql`): add logs, as the owner, to
   aircraft the owner can write (any but retired); the bytes go to storage with an upload
   token for one path, good for two hours. Logs are filed by flight controller; a key never
@@ -180,6 +182,12 @@ runs as the owner.
   minted in SQL like storage's own: HS256 over `{url, scope: 'download', iat, exp}`, 10
   minutes. Every URL given is a row in `key_download_grants` (owners read theirs, admins all;
   no client writes; not in the generic audit trail).
+- **Editing** (v3.0, `20261215220000_v30_edit_keys.sql`): `key_update_flight` sets the title,
+  notes, tags and pilot of a flight the owner can edit (`app.can_write_flight`), nothing else.
+  The pilot is narrower than on the flight page: only the owner, an admin or an operator of
+  that flight's aircraft, since a pilot reads a GPS-private flight's raw log. Every change is
+  a row in `key_flight_edits` (admins read it; no client writes) and in `audit_log` with the
+  owner as actor. `key_list_logs` gives each log's tags.
 - Storage before 1.60.7 also takes a download-shaped token (ours, or the app's own 1-hour
   links) on its upload route for the same path, where it can only create the object if
   nothing is there (no overwrite). 1.60.7 and later bind a token to download or upload.
@@ -188,14 +196,16 @@ Only a key's sha256 is stored, in a column no client can read; the audit trail r
 made and revoked without it. A key stops at once when it's revoked or expires, or when its
 owner is banned or deleted. Up to 20 active keys per person.
 
-Signing needs the JWT secret as `app.settings.jwt_secret`. Production's PostgREST sets it
-in every request (`PGRST_APP_SETTINGS_JWT_SECRET`); a local stack from the Supabase CLI
-has it at database level already.
+Signing needs the JWT secret. Since Dec 14 2026 it lives in Vault (name `jwt_secret`), read
+only through `app.jwt_secret()` (`20261214160000_jwt_secret_in_vault.sql`), never as a
+setting; a local stack copies its database-level `app.settings.jwt_secret` into Vault on
+the first run.
 
 **Tests.** `tests/keys/run.sh`: the SQL matrix (`keys_matrix.sql`: keys, scopes, every
-function's refusals, what each kind of member may list and download, the grant trail,
-grants and search paths), then the HTTP end to end on the dev stack (real GoTrue, PostgREST
-and Storage: uploads, signed downloads, tokens refused elsewhere). `tests/uploader/run.sh`:
+function's refusals, what each kind of member may list, download and edit, the pilot rule,
+the grant and edit trails, grants and search paths), then the HTTP end to end on the dev
+stack (real GoTrue, PostgREST and Storage: uploads, signed downloads, tokens refused
+elsewhere, edits). `tests/uploader/run.sh`:
 the CLI's unit tests against a fake API under every python3 here (macOS's is 3.9, the oldest
 supported), then the end to end on the dev stack: uploads through `flights_upload.py`, the
 dev parser, then pulls (GPS-stripped, raw, parameters, a second run that fetches nothing).

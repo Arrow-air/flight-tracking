@@ -1,6 +1,7 @@
 -- =============================================================================
 -- Key matrix (v2.6 upload keys, migration 20261211130000_v26_upload_keys.sql;
--- v2.9 scopes and downloads, 20261211150000_v29_download_keys.sql)
+-- v2.9 scopes and downloads, 20261211150000_v29_download_keys.sql; v3.0 flight
+-- edits, 20261215220000_v30_edit_keys.sql)
 -- Run as postgres after `supabase db reset`, via tests/keys/run.sh, or alone:
 --   docker exec -i supabase_db_flight-tracking psql -U postgres -d postgres \
 --     -v ON_ERROR_STOP=1 -f - < tests/keys/keys_matrix.sql
@@ -30,6 +31,9 @@
 --   params  key_log_params
 --   trail   key_download_grants: every URL recorded, readable by the right
 --           people, written by nobody else
+--   edit    v3.0: key_update_flight sets title, notes, tags and pilot of
+--           flights the owner can edit, nothing else; the pilot rule; limits;
+--           key_flight_edits for admins; key_list_logs' tags
 -- =============================================================================
 
 drop schema if exists tests_keys cascade;
@@ -69,7 +73,17 @@ insert into tests_keys.f values
   ('ld3', 'dd000000-0000-4000-8000-000000000003'), ('ld4', 'dd000000-0000-4000-8000-000000000004'),
   ('ld5', 'dd000000-0000-4000-8000-000000000005'), ('ld6', 'dd000000-0000-4000-8000-000000000006'),
   ('ld7', 'dd000000-0000-4000-8000-000000000007'), ('ld8', 'dd000000-0000-4000-8000-000000000008'),
-  ('ld9', 'dd000000-0000-4000-8000-000000000009');
+  ('ld9', 'dd000000-0000-4000-8000-000000000009'),
+  -- v3.0 edits: three aircraft, three people, four flights, a log
+  ('ace1',   'ae000000-0000-4000-8000-0000000000e1'),  -- active: oper, ktw1, ktw2 operate it
+  ('ace2',   'ae000000-0000-4000-8000-0000000000e2'),  -- active: julius operates it
+  ('ace3',   'ae000000-0000-4000-8000-0000000000e3'),  -- retired: oper operates it
+  ('ktw1',   '44444444-0000-4000-8000-000000000011'),  -- "Key Twin", operator of ace1
+  ('ktw2',   '44444444-0000-4000-8000-000000000012'),  -- "Key Twin" too, operator of ace1
+  ('kout',   '44444444-0000-4000-8000-000000000013'),  -- "Key Outsider", operates nothing
+  ('fe1', 'fe000000-0000-4000-8000-000000000001'), ('fe2', 'fe000000-0000-4000-8000-000000000002'),
+  ('fe3', 'fe000000-0000-4000-8000-000000000003'), ('fe4', 'fe000000-0000-4000-8000-000000000004'),
+  ('le1', 'de000000-0000-4000-8000-000000000001');
 insert into tests_keys.f select 'quiver', id from public.aircraft_types where name = 'Quiver';
 
 -- Keys made during the run: slot -> the key text (shown once) and its id
@@ -353,6 +367,22 @@ begin
   return r;
 end $$;
 
+-- v3.0: key_update_flight, as an uploader or an agent calls it
+create or replace function tests_keys.edit(p_key text, p_flight uuid, p_details jsonb)
+returns jsonb language plpgsql as $$
+declare r jsonb; s text; m text; h text;
+begin
+  perform tests_keys.impersonate_anon();
+  begin
+    r := public.key_update_flight(p_key, p_flight, p_details);
+  exception when others then
+    get stacked diagnostics s = returned_sqlstate, m = message_text, h = pg_exception_hint;
+    r := tests_keys.err(s, m, h);
+  end;
+  perform tests_keys.unimpersonate();
+  return r;
+end $$;
+
 -- The fixture names of the logs in a reply, in order ('ld2,ld3'), and with
 -- what each got ('ld1=no_raw_access,ld2=ok').
 create or replace function tests_keys.labels(p jsonb) returns text
@@ -390,12 +420,17 @@ begin
   delete from public.key_download_grants
    where key_id in (select id from public.upload_keys where name like 'kt %')
       or flight_id in (select f.id from public.flights f where f.aircraft_id = any (v_ac));
+  delete from public.key_flight_edits
+   where key_id in (select id from public.upload_keys where name like 'kt %')
+      or flight_id in (select f.id from public.flights f where f.aircraft_id = any (v_ac));
   delete from public.flights where aircraft_id = any (v_ac);
+  delete from public.tags where lower(name) like 'kt-%';
   delete from public.sites where name = 'Key matrix site';
   delete from public.aircraft_operators where aircraft_id = any (v_ac);
   delete from public.aircraft where id = any (v_ac);
   delete from public.upload_keys where name like 'kt %';
-  delete from auth.users where id in (tests_keys.fid('kban'), tests_keys.fid('kdel'));
+  delete from auth.users where id in (tests_keys.fid('kban'), tests_keys.fid('kdel'), tests_keys.fid('ktw1'),
+                                     tests_keys.fid('ktw2'), tests_keys.fid('kout'));
   update public.user_profiles set gps_default_private = true where id = tests_keys.fid('oper');
 end $$;
 
@@ -1109,16 +1144,28 @@ begin
     coalesce(r ->> 'sqlstate', 'ACCEPTED') || ': ' || coalesce(r ->> 'message', ''));
 end $$;
 
--- K27 [begin-] without the JWT secret it says what's missing, and creates nothing
+-- K27 [begin-] without the JWT secret it says what's missing, and creates nothing.
+-- Since Dec 14 2026 (20261214160000_jwt_secret_in_vault.sql) the secret comes
+-- from Vault through app.jwt_secret(), never a setting: here that function
+-- answers null for one call, in a block that's rolled back.
 do $$
 declare r jsonb; ok bool;
 begin
-  perform set_config('app.settings.jwt_secret', '', true);
-  r := tests_keys.begin_upload(tests_keys.key('oper1'), tests_keys.fid('ac1'), 'nosecret.bin',
-         tests_keys.sum('nosecret'), 1);
-  ok := r ->> 'message' like '%app.settings.jwt_secret%'
-        and not exists (select 1 from public.flight_logs where checksum = tests_keys.sum('nosecret'));
-  perform tests_keys.record('begin', 'K27- no app.settings.jwt_secret: error names it, nothing created', ok,
+  begin
+    create or replace function app.jwt_secret() returns text
+      language sql stable security definer set search_path = '' as $f$ select null::text $f$;
+    r := tests_keys.begin_upload(tests_keys.key('oper1'), tests_keys.fid('ac1'), 'nosecret.bin',
+           tests_keys.sum('nosecret'), 1);
+    raise exception 'K27 undo';
+  exception when others then
+    if sqlerrm <> 'K27 undo' then
+      r := tests_keys.err(sqlstate, sqlerrm, null);
+    end if;
+  end;
+  ok := r ->> 'message' like '%jwt_secret in Vault%'
+        and not exists (select 1 from public.flight_logs where checksum = tests_keys.sum('nosecret'))
+        and coalesce(app.jwt_secret(), '') <> '';
+  perform tests_keys.record('begin', 'K27- no JWT secret in Vault: error names it, nothing created', ok,
     coalesce(r ->> 'sqlstate', 'ACCEPTED') || ': ' || coalesce(r ->> 'message', ''));
 end $$;
 
@@ -1757,9 +1804,10 @@ begin
         and (e ->> 'raw_size')::bigint = 2001 and e ->> 'raw_sha256' = tests_keys.sum('dl2')
         and (e ->> 'sanitized')::bool and (e ->> 'sanitized_size')::bigint = 1800
         and (e ->> 'can_raw')::bool
-        and keys = '{aircraft,battery,can_raw,duration_s,fc_board,fc_uid,file_name,flight_id,gps_private,health_score,log_id,notes,pilot,raw_sha256,raw_size,sanitized,sanitized_size,site,started_at,status,title,uploaded_at}'
+        and e -> 'tags' = '[]'::jsonb
+        and keys = '{aircraft,battery,can_raw,duration_s,fc_board,fc_uid,file_name,flight_id,gps_private,health_score,log_id,notes,pilot,raw_sha256,raw_size,sanitized,sanitized_size,site,started_at,status,tags,title,uploaded_at}'
         and r::text !~ '(token|object_path|sanitized_path|/storage/)';
-  perform tests_keys.record('list', 'K51+ per log: flight, aircraft, pilot, site, summary basics, FC, file, sizes, sha256, can_raw; no paths', ok,
+  perform tests_keys.record('list', 'K51+ per log: flight, aircraft, pilot, site, tags, summary basics, FC, file, sizes, sha256, can_raw; no paths', ok,
     coalesce(e::text, r::text));
 end $$;
 
@@ -2111,6 +2159,617 @@ begin
            and not exists (select 1 from pg_trigger where tgrelid = 'public.key_download_grants'::regclass
                                                      and not tgisinternal);
   perform tests_keys.record('trail', 'K63- no client insert/update/delete on key_download_grants (even admin); not in audit_log', ok, d);
+end $$;
+
+-- =============================================================================
+-- Edit fixtures (as postgres): three aircraft, three people, four flights
+--   ace1 active   operators oper, ktw1, ktw2   fe1 oper's, notes, site, incident, a parsed log (le1)
+--                                              fe4 eleven tags: kt-t01..kt-t10 and KT-Legacy
+--   ace2 active   operator julius              fe2 thomas's
+--   ace3 retired  operator oper                fe3 oper's
+--   ktw1 and ktw2 are both called "Key Twin"; kout ("Key Outsider") operates
+--   nothing; julius is a manufacturer, thomas an admin.
+-- =============================================================================
+insert into auth.users (
+  instance_id, id, aud, role, email, encrypted_password, email_confirmed_at,
+  raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+  confirmation_token, recovery_token, email_change, email_change_token_new
+)
+select '00000000-0000-0000-0000-000000000000', tests_keys.fid(k), 'authenticated', 'authenticated',
+       email, '', now(), '{"provider":"email","providers":["email"]}', jsonb_build_object('name', name),
+       now(), now(), '', '', '', ''
+  from (values ('ktw1', 'key-twin-1@example.com', 'Key Twin'),
+               ('ktw2', 'key-twin-2@example.com', 'key twin'),
+               ('kout', 'key-outsider@example.com', 'Key Outsider')) v(k, email, name);
+
+insert into public.aircraft (id, serial, name, type_id, status, created_by)
+values
+  (tests_keys.fid('ace1'), 'KEY-ACE1', 'Edit test 1', tests_keys.fid('quiver'), 'active', tests_keys.fid('thomas')),
+  (tests_keys.fid('ace2'), 'KEY-ACE2', null, tests_keys.fid('quiver'), 'active', tests_keys.fid('thomas')),
+  (tests_keys.fid('ace3'), 'KEY-ACE3', null, tests_keys.fid('quiver'), 'retired', tests_keys.fid('thomas'));
+
+insert into public.aircraft_operators (aircraft_id, user_id, granted_by)
+select tests_keys.fid(a), tests_keys.fid(u), tests_keys.fid('thomas')
+  from (values ('ace1', 'oper'), ('ace1', 'ktw1'), ('ace1', 'ktw2'), ('ace2', 'julius'), ('ace3', 'oper')) v(a, u);
+
+insert into public.flights (id, aircraft_id, title, notes, created_by, site_id, gps_private, started_at, ended_at,
+                            session_id, incident, incident_notes)
+values
+  (tests_keys.fid('fe1'), tests_keys.fid('ace1'), 'fe1', E'first notes  \n', tests_keys.fid('oper'),
+   tests_keys.fid('site'), true, '2026-12-10 10:00Z', '2026-12-10 10:20Z', tests_keys.fid('sess'), 'other', 'kept'),
+  (tests_keys.fid('fe2'), tests_keys.fid('ace2'), 'fe2', null, tests_keys.fid('thomas'), null, false,
+   '2026-12-11 10:00Z', null, null, 'none', null),
+  (tests_keys.fid('fe3'), tests_keys.fid('ace3'), 'fe3', null, tests_keys.fid('oper'), null, true,
+   '2026-12-12 10:00Z', null, null, 'none', null),
+  (tests_keys.fid('fe4'), tests_keys.fid('ace1'), 'fe4', null, tests_keys.fid('oper'), null, true,
+   '2026-12-13 10:00Z', null, null, 'none', null);
+
+insert into public.tags (name, created_by)
+select n, tests_keys.fid('thomas')
+  from (select 'kt-t' || lpad(i::text, 2, '0') from generate_series(1, 10) i
+        union all select 'KT-Legacy') t(n);
+insert into public.flight_tags (flight_id, tag_id)
+select tests_keys.fid('fe4'), id from public.tags where lower(name) like 'kt-%';
+
+insert into public.flight_logs (id, flight_id, object_path, checksum, size_bytes, uploaded_by, status)
+values (tests_keys.fid('le1'), tests_keys.fid('fe1'),
+        tests_keys.fid('fe1') || '/' || left(tests_keys.sum('le1'), 12) || '_00000120.BIN',
+        tests_keys.sum('le1'), 4242, tests_keys.fid('oper'), 'parsed');
+
+-- =============================================================================
+-- edit — v3.0: key_update_flight
+-- =============================================================================
+
+-- K64 [edit+] a key may have edit, alone or with the others (upload, download,
+-- edit, each once); keys without it keep theirs; whoami says it; the table
+-- takes any non-empty mix and nothing else
+do $$
+declare ok bool; r1 jsonb; r2 jsonb; r3 jsonb; d text := ''; s text;
+begin
+  r1 := tests_keys.new_scoped_key('ed_oper', 'oper', '{edit}');
+  r2 := tests_keys.new_scoped_key('all_oper', 'oper', '{edit,download,upload,edit}');
+  perform tests_keys.new_scoped_key('ed_thomas', 'thomas', '{edit}');
+  perform tests_keys.new_scoped_key('ed_julius', 'julius', '{edit}');
+  perform tests_keys.new_scoped_key('ed_rev', 'oper', '{edit}');
+  perform tests_keys.new_scoped_key('ed_exp', 'oper', '{upload,edit}');
+  r3 := tests_keys.whoami(tests_keys.key('ed_oper'));
+  ok := r1 -> 'scopes' = '["edit"]' and r2 -> 'scopes' = '["upload", "download", "edit"]'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('all_oper')) = '{upload,download,edit}'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('up_oper')) = '{upload}'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('dl_oper')) = '{download}'
+        and (select scopes from public.upload_keys where id = tests_keys.kid('both')) = '{upload,download}'
+        and r3 -> 'key' -> 'scopes' = '["edit"]' and (r3 -> 'owner' ->> 'id')::uuid = tests_keys.fid('oper');
+  d := concat_ws(' ', r1 -> 'scopes', r2 -> 'scopes', r3 -> 'key' -> 'scopes');
+  foreach s in array array['{edit}', '{upload,edit}', '{download,edit}', '{edit,upload,download}'] loop
+    begin
+      update public.upload_keys set scopes = s::text[] where id = tests_keys.kid('ed_rev');
+      d := d || ' ' || s || ' ok';
+    exception when check_violation then ok := false; d := d || ' ' || s || ' REFUSED';
+    end;
+  end loop;
+  foreach s in array array['{edit,edit}', '{upload,download,edit,edit}', '{edit,admin}', '{Edit}', '{edit,NULL}',
+                           '{upload,upload}'] loop
+    begin
+      update public.upload_keys set scopes = s::text[] where id = tests_keys.kid('ed_rev');
+      ok := false; d := d || ' ' || s || ' STORED';
+    exception when check_violation then d := d || ' ' || s || ' 23514';
+    end;
+  end loop;
+  update public.upload_keys set scopes = '{edit}' where id = tests_keys.kid('ed_rev');
+  foreach s in array array['{edit,admin}', '{Edit}', '{edit,NULL}'] loop
+    r1 := tests_keys.new_scoped_key('bad_edit', 'oper', s::text[]);
+    ok := ok and r1 ->> 'sqlstate' = '22023' and r1 ->> 'message' like '%scopes are upload, download and edit';
+    d := d || ' create ' || s || '=' || coalesce(r1 ->> 'sqlstate', 'ACCEPTED');
+  end loop;
+  perform tests_keys.record('edit', 'K64+ scope edit alone or with upload/download (that order, once); old keys keep theirs; whoami; the check', ok, d);
+end $$;
+
+-- K65 [edit-] keys without edit (upload, download, both): refused like a bad
+-- key (28000, same words) with a hint naming Edit flight details; nothing
+-- changes and the refusal doesn't count as use
+do $$
+declare ok bool := true; d text := ''; r jsonb; slot text; t0 timestamptz := now() - interval '2 hours';
+        v_before jsonb := (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1'));
+        n0 bigint := (select count(*) from public.key_flight_edits);
+begin
+  foreach slot in array array['up_oper', 'dl_oper', 'both'] loop
+    update public.upload_keys set last_used_at = t0 where id = tests_keys.kid(slot);
+    r := tests_keys.edit(tests_keys.key(slot), tests_keys.fid('fe1'), '{"title": "nope", "add_tags": ["kt-nope"]}');
+    ok := ok and r ->> 'sqlstate' = '28000' and r ->> 'message' = 'upload key not accepted'
+             and r ->> 'hint' = format('This key can''t edit flight details (its scopes: %s). Make a key with "Edit flight details" ticked on your profile page.',
+                                       (select array_to_string(scopes, ', ') from public.upload_keys where id = tests_keys.kid(slot)))
+             and (select last_used_at from public.upload_keys where id = tests_keys.kid(slot)) = t0;
+    d := d || slot || '=' || coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ';
+  end loop;
+  ok := ok and (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1')) = v_before
+           and not exists (select 1 from public.tags where name = 'kt-nope')
+           and (select count(*) from public.key_flight_edits) = n0;
+  perform tests_keys.record('edit', 'K65- upload, download and upload+download keys can''t edit: 28000 with an Edit flight details hint; nothing changed or used', ok,
+    d || coalesce(r ->> 'hint', ''));
+end $$;
+
+-- K66 [edit+] title: trimmed, 200 characters at most, one line; "" and null
+-- clear it; the reply is the flight's details and what changed
+do $$
+declare ok bool; d text; r jsonb; keys text[]; ed text := tests_keys.key('ed_oper'); fe uuid := tests_keys.fid('fe1');
+begin
+  r := tests_keys.edit(ed, fe, '{"title": "  Hover test 3 \t"}');
+  keys := array(select k from jsonb_object_keys(r) k order by k);
+  d := r::text;
+  ok := r ->> 'title' = 'Hover test 3' and r -> 'changed' = '["title"]'
+        and keys = '{aircraft,changed,flight_id,notes,pilot,started_at,tags,title,updated_at}'
+        and r -> 'aircraft' = jsonb_build_object('id', tests_keys.fid('ace1'), 'serial', 'KEY-ACE1', 'name', 'Edit test 1')
+        and r ->> 'flight_id' = fe::text and (r ->> 'started_at')::timestamptz = '2026-12-10 10:00Z'
+        and r ->> 'notes' = E'first notes  \n' and r -> 'tags' = '[]' and jsonb_typeof(r -> 'pilot') = 'null'
+        and (select title from public.flights where id = fe) = 'Hover test 3';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('title', repeat('t', 200)));
+  ok := ok and char_length(r ->> 'title') = 200;
+  r := tests_keys.edit(ed, fe, jsonb_build_object('title', repeat('t', 201)));
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'title is 200 characters at most, not 201';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('title', E'two\nlines'));
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' like 'title is one line%';
+  r := tests_keys.edit(ed, fe, '{"title": 42}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'title takes a string (or null to clear it), not number';
+  ok := ok and (select title from public.flights where id = fe) = repeat('t', 200);
+  r := tests_keys.edit(ed, fe, '{"title": "   "}');
+  ok := ok and jsonb_typeof(r -> 'title') = 'null' and r -> 'changed' = '["title"]';
+  perform tests_keys.edit(ed, fe, '{"title": "Back"}');
+  r := tests_keys.edit(ed, fe, '{"title": null}');
+  ok := ok and jsonb_typeof(r -> 'title') = 'null' and (select title from public.flights where id = fe) is null;
+  perform tests_keys.edit(ed, fe, '{"title": "Hover test 3"}');
+  perform tests_keys.record('edit', 'K66+ title: trimmed, at most 200, one line; "" and null clear it; the reply''s fields', ok, d);
+end $$;
+
+-- K67 [edit+] notes: replace; append after a blank line (or alone, on a
+-- flight without notes); not both at once; 20,000 characters at most after
+-- the change; "" and null clear them
+do $$
+declare ok bool; d text; r jsonb; ed text := tests_keys.key('ed_oper'); fe uuid := tests_keys.fid('fe1');
+begin
+  r := tests_keys.edit(ed, fe, jsonb_build_object('append_notes', E'  Wind 5 kt.\n'));
+  d := coalesce(r ->> 'notes', r::text);
+  ok := r ->> 'notes' = E'first notes\n\nWind 5 kt.' and r -> 'changed' = '["notes"]';
+  -- the same append again (a retry after a lost answer) isn't added twice;
+  -- a text that's only the end of the last paragraph is
+  r := tests_keys.edit(ed, fe, '{"append_notes": "Wind 5 kt."}');
+  ok := ok and r ->> 'notes' = E'first notes\n\nWind 5 kt.' and r -> 'changed' = '[]';
+  r := tests_keys.edit(ed, fe, '{"append_notes": "kt."}');
+  ok := ok and r ->> 'notes' = E'first notes\n\nWind 5 kt.\n\nkt.';
+  r := tests_keys.edit(ed, fe, '{"notes": "Replaced."}');
+  ok := ok and r ->> 'notes' = 'Replaced.';
+  r := tests_keys.edit(ed, fe, '{"notes": ""}');
+  ok := ok and jsonb_typeof(r -> 'notes') = 'null';
+  r := tests_keys.edit(ed, fe, '{"append_notes": "Only line."}');
+  ok := ok and r ->> 'notes' = 'Only line.';
+  r := tests_keys.edit(ed, fe, '{"notes": "a", "append_notes": "b"}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' like 'notes replaces the notes and append_notes adds to them%';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('notes', repeat('n', 20000)));
+  ok := ok and char_length(r ->> 'notes') = 20000;
+  r := tests_keys.edit(ed, fe, '{"append_notes": "x"}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'notes are 20,000 characters at most; these would be 20003';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('notes', repeat('n', 20001)));
+  ok := ok and r ->> 'sqlstate' = '22023';
+  r := tests_keys.edit(ed, fe, '{"append_notes": 5}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'append_notes takes a string, not number';
+  ok := ok and char_length((select notes from public.flights where id = fe)) = 20000;
+  r := tests_keys.edit(ed, fe, '{"notes": null}');
+  ok := ok and jsonb_typeof(r -> 'notes') = 'null' and (select notes from public.flights where id = fe) is null;
+  perform tests_keys.edit(ed, fe, '{"notes": "first notes"}');
+  perform tests_keys.record('edit', 'K67+ notes: replace, append after a blank line (not twice: a retry), not both; 20,000 at most after the change; "" and null clear', ok, d);
+end $$;
+
+-- K68 [edit+] tags: replace, add, remove; names trimmed and lowercased like
+-- Quick Log's, each once; a missing tag is made by the key's owner; 1 to 40
+-- characters, no commas or control characters; at most 10 on a flight after
+-- a call that adds (taking off is always allowed); names compare in any case
+do $$
+declare ok bool; d text := ''; r jsonb; v jsonb; ed text := tests_keys.key('ed_oper');
+        fe uuid := tests_keys.fid('fe1'); f4 uuid := tests_keys.fid('fe4');
+begin
+  r := tests_keys.edit(ed, fe, '{"tags": ["  KT-Auto ", "kt-endurance", "KT-AUTO"]}');
+  d := coalesce((r -> 'tags')::text, r::text);
+  ok := r -> 'tags' = '["kt-auto", "kt-endurance"]' and r -> 'changed' = '["tags"]'
+        and (select created_by from public.tags where name = 'kt-auto') = tests_keys.fid('oper')
+        and (select created_by from public.tags where name = 'kt-endurance') = tests_keys.fid('oper');
+  r := tests_keys.edit(ed, fe, '{"add_tags": ["kt-crash", "kt-auto"], "remove_tags": ["KT-Endurance", "kt-nothere"]}');
+  ok := ok and r -> 'tags' = '["kt-auto", "kt-crash"]' and r -> 'changed' = '["tags"]'
+           and (select count(*) from public.tags where name = 'kt-auto') = 1
+           and not exists (select 1 from public.tags where name = 'kt-nothere');
+  r := tests_keys.edit(ed, fe, '{"tags": ["kt-auto"], "add_tags": ["kt-x"]}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' like 'tags replaces the tags%';
+  r := tests_keys.edit(ed, fe, '{"add_tags": ["kt-x"], "remove_tags": ["KT-X "]}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'kt-x is in both add_tags and remove_tags';
+  for v in select x from jsonb_array_elements(jsonb_build_array(
+             jsonb_build_array('kt-' || repeat('a', 38)), '["kt-a,b"]'::jsonb, jsonb_build_array(E'kt-tab\there'),
+             '[""]'::jsonb, '["   "]'::jsonb, '[3]'::jsonb, '"kt-auto"'::jsonb, '{"a": 1}'::jsonb,
+             (select jsonb_agg('kt-many' || i) from generate_series(1, 51) i))) x loop
+    r := tests_keys.edit(ed, fe, jsonb_build_object('add_tags', v));
+    ok := ok and r ->> 'sqlstate' = '22023';
+    d := d || ' ' || coalesce(r ->> 'sqlstate', 'ACCEPTED');
+  end loop;
+  ok := ok and (select count(*) from public.flight_tags where flight_id = fe) = 2
+           and not exists (select 1 from public.tags where name like 'kt-many%' or name like 'kt-a%a');
+  r := tests_keys.edit(ed, fe, jsonb_build_object('add_tags', jsonb_build_array('kt-' || repeat('b', 37))));
+  ok := ok and r -> 'changed' = '["tags"]' and jsonb_array_length(r -> 'tags') = 3;
+  r := tests_keys.edit(ed, fe, '{"tags": []}');
+  ok := ok and r -> 'tags' = '[]' and not exists (select 1 from public.flight_tags where flight_id = fe);
+  perform tests_keys.edit(ed, fe, '{"tags": ["kt-auto"]}');
+  r := tests_keys.edit(ed, fe, '{"tags": null}');
+  ok := ok and r -> 'tags' = '[]' and r -> 'changed' = '["tags"]';
+  -- fe4 has 11 tags (set signed in, before the limit)
+  r := tests_keys.edit(ed, f4, '{"add_tags": ["kt-new"]}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'a flight takes 10 tags at most; this would give it 12';
+  r := tests_keys.edit(ed, f4, '{"remove_tags": ["kt-legacy"]}');
+  ok := ok and r -> 'changed' = '["tags"]' and jsonb_array_length(r -> 'tags') = 10 and not (r -> 'tags') ? 'KT-Legacy';
+  r := tests_keys.edit(ed, f4, '{"add_tags": ["kt-new"]}');
+  ok := ok and r ->> 'sqlstate' = '22023';
+  r := tests_keys.edit(ed, f4, '{"add_tags": ["kt-new"], "remove_tags": ["kt-t01"]}');
+  ok := ok and jsonb_array_length(r -> 'tags') = 10 and (r -> 'tags') ? 'kt-new' and not (r -> 'tags') ? 'kt-t01';
+  r := tests_keys.edit(ed, f4, jsonb_build_object('tags', (select jsonb_agg('kt-r' || i) from generate_series(1, 11) i)));
+  ok := ok and r ->> 'sqlstate' = '22023';
+  r := tests_keys.edit(ed, f4, jsonb_build_object('tags', (select jsonb_agg('kt-r' || i) from generate_series(1, 10) i)));
+  ok := ok and jsonb_array_length(r -> 'tags') = 10 and (r -> 'tags') ? 'kt-r10';
+  d := d || ' fe4 ' || coalesce((r -> 'tags')::text, r::text);
+  perform tests_keys.record('edit', 'K68+ tags: replace/add/remove, normalized, made by the owner; names 1-40, no commas or control characters; 10 a flight', ok, d);
+end $$;
+
+-- K69 [edit+] pilot: "me", an operator of the flight's aircraft (by id), an
+-- admin (by name, any case), none or null; an outsider is refused (a pilot
+-- reads a GPS-private flight's raw log), even with an admin's key; an
+-- ambiguous or unknown name or id is refused; no message carries an email.
+-- A pilot set signed in stays when a key names them again (no change).
+do $$
+declare ok bool; d text := ''; r jsonb; said text := ''; ed text := tests_keys.key('ed_oper');
+        fe uuid := tests_keys.fid('fe1');
+begin
+  r := tests_keys.edit(ed, fe, '{"pilot": "me"}');
+  ok := r -> 'pilot' = jsonb_build_object('id', tests_keys.fid('oper'), 'name', 'Operator Test') and r -> 'changed' = '["pilot"]';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('pilot', tests_keys.fid('ktw1')::text));
+  ok := ok and r -> 'pilot' ->> 'id' = tests_keys.fid('ktw1')::text;
+  r := tests_keys.edit(ed, fe, '{"pilot": "THOMAS"}');
+  ok := ok and r -> 'pilot' = jsonb_build_object('id', tests_keys.fid('thomas'), 'name', 'Thomas');
+  r := tests_keys.edit(ed, fe, '{"pilot": " None "}');
+  ok := ok and jsonb_typeof(r -> 'pilot') = 'null' and r -> 'changed' = '["pilot"]';
+  perform tests_keys.edit(ed, fe, '{"pilot": "Me"}');
+  r := tests_keys.edit(ed, fe, '{"pilot": null}');
+  ok := ok and jsonb_typeof(r -> 'pilot') = 'null' and (select pilot_id from public.flights where id = fe) is null;
+  d := 'set ok=' || ok;
+  -- refused
+  r := tests_keys.edit(ed, fe, '{"pilot": "julius"}');
+  said := said || concat_ws(' ', r ->> 'message', r ->> 'hint');
+  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' = '"Julius" can''t be made this flight''s pilot with a key'
+           and r ->> 'hint' like 'With a key, the pilot is the key''s owner ("me"), an admin, an operator of the flight''s aircraft, or nobody.%';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('pilot', tests_keys.fid('kout')::text));
+  said := said || concat_ws(' ', r ->> 'message', r ->> 'hint');
+  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' like '"Key Outsider" can''t be made%';
+  r := tests_keys.edit(ed, fe, '{"pilot": "Key Twin"}');
+  said := said || concat_ws(' ', r ->> 'message', r ->> 'hint');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'more than one person on the app is called "Key Twin"'
+           and r ->> 'hint' = 'Give the pilot''s profile id instead.';
+  r := tests_keys.edit(ed, fe, '{"pilot": "Nobody Here"}');
+  said := said || concat_ws(' ', r ->> 'message', r ->> 'hint');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'nobody on the app is called "Nobody Here"';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('pilot', '00000000-0000-4000-8000-00000000abcd'));
+  said := said || concat_ws(' ', r ->> 'message', r ->> 'hint');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'no profile has the id 00000000-0000-4000-8000-00000000abcd';
+  r := tests_keys.edit(ed, fe, '{"pilot": 7}');
+  ok := ok and r ->> 'sqlstate' = '22023';
+  -- an email is no name, and nothing about anyone's email comes back
+  r := tests_keys.edit(ed, fe, '{"pilot": "key-outsider@example.com"}');
+  ok := ok and r ->> 'sqlstate' = '22023' and r ->> 'message' = 'nobody on the app is called "key-outsider@example.com"';
+  ok := ok and said !~ '@' and (select pilot_id from public.flights where id = fe) is null;
+  -- an admin's key names the same people, no others: an operator of ace2 yes, kout no
+  r := tests_keys.edit(tests_keys.key('ed_thomas'), tests_keys.fid('fe2'), '{"pilot": "Julius"}');
+  ok := ok and r -> 'pilot' ->> 'id' = tests_keys.fid('julius')::text;
+  r := tests_keys.edit(tests_keys.key('ed_thomas'), tests_keys.fid('fe2'), '{"pilot": "Key Outsider"}');
+  ok := ok and r ->> 'sqlstate' = 'P0001'
+           and (select pilot_id from public.flights where id = tests_keys.fid('fe2')) = tests_keys.fid('julius');
+  -- set signed in to someone a key couldn't name: naming them again changes nothing
+  update public.flights set pilot_id = tests_keys.fid('kout') where id = fe;
+  r := tests_keys.edit(ed, fe, '{"pilot": "key outsider", "title": "Hover test 3"}');
+  ok := ok and r -> 'changed' = '[]' and r -> 'pilot' ->> 'id' = tests_keys.fid('kout')::text;
+  r := tests_keys.edit(ed, fe, '{"pilot": "me"}');
+  ok := ok and r -> 'pilot' ->> 'id' = tests_keys.fid('oper')::text;
+  perform tests_keys.record('edit', 'K69+ pilot: me, an operator, an admin, none/null; outsiders refused even for an admin''s key; ambiguous/unknown refused, no emails', ok,
+    d || ' ' || said);
+end $$;
+
+-- K70 [edit-] only flights the owner can edit: an operator's key on their
+-- aircraft (a retired one too), not another's, and the same words for a
+-- flight that doesn't exist; a manufacturer's key only where they operate;
+-- an admin's anywhere; an owner who loses the aircraft loses the flights
+do $$
+declare ok bool; d text := ''; r jsonb; ed text := tests_keys.key('ed_oper');
+begin
+  r := tests_keys.edit(ed, tests_keys.fid('fe2'), '{"title": "x"}');
+  d := coalesce(r ->> 'sqlstate', 'ACCEPTED') || ' ' || coalesce(r ->> 'message', '');
+  ok := r ->> 'sqlstate' = 'P0001' and r ->> 'message' = 'that flight isn''t one you can edit';
+  r := tests_keys.edit(ed, '00000000-0000-4000-8000-00000000fe00', '{"title": "x"}');
+  ok := ok and r ->> 'sqlstate' = 'P0001' and r ->> 'message' = 'that flight isn''t one you can edit';
+  r := tests_keys.edit(ed, null, '{"title": "x"}');
+  ok := ok and r ->> 'sqlstate' = '22023';
+  r := tests_keys.edit(ed, tests_keys.fid('fe3'), '{"title": "retired, still yours"}');
+  ok := ok and r ->> 'title' = 'retired, still yours';
+  r := tests_keys.edit(tests_keys.key('ed_julius'), tests_keys.fid('fe1'), '{"title": "x"}');
+  ok := ok and r ->> 'sqlstate' = 'P0001';
+  r := tests_keys.edit(tests_keys.key('ed_julius'), tests_keys.fid('fe2'), '{"title": "julius was here"}');
+  ok := ok and r ->> 'title' = 'julius was here';
+  r := tests_keys.edit(tests_keys.key('ed_thomas'), tests_keys.fid('fe1'), '{"append_notes": "admin note"}');
+  ok := ok and r ->> 'notes' = E'first notes\n\nadmin note';
+  r := tests_keys.edit(tests_keys.key('ed_thomas'), tests_keys.fid('fe3'), '{}');
+  ok := ok and r -> 'changed' = '[]';
+  delete from public.aircraft_operators where aircraft_id = tests_keys.fid('ace3') and user_id = tests_keys.fid('oper');
+  r := tests_keys.edit(ed, tests_keys.fid('fe3'), '{"title": "x"}');
+  ok := ok and r ->> 'sqlstate' = 'P0001';
+  insert into public.aircraft_operators (aircraft_id, user_id, granted_by)
+  values (tests_keys.fid('ace3'), tests_keys.fid('oper'), tests_keys.fid('thomas'));
+  ok := ok and (select title from public.flights where id = tests_keys.fid('fe3')) = 'retired, still yours'
+           and (select title from public.flights where id = tests_keys.fid('fe2')) = 'julius was here';
+  perform tests_keys.edit(ed, tests_keys.fid('fe1'), '{"notes": "first notes"}');
+  perform tests_keys.record('edit', 'K70- flights the owner can edit only (operator incl. retired aircraft, manufacturer where operating, admin anywhere); one refusal', ok, d);
+end $$;
+
+-- K71 [edit-] any detail but the seven is an error naming it (a typo never
+-- silently does nothing), and so is a p_details that isn't an object
+do $$
+declare ok bool := true; d text := ''; r jsonb; v text;
+        v_before jsonb := (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1'));
+begin
+  foreach v in array array['{"titel": "x"}', '{"gps_private": false}', '{"site": "x", "title": "y"}',
+                           '{"pilot": "me", "incident": "crash"}', '{"started_at": "2026-01-01"}',
+                           '{"aircraft_id": "x"}', '[]', '"x"', 'null'] loop
+    r := tests_keys.edit(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), v::jsonb);
+    ok := ok and r ->> 'sqlstate' = '22023'
+             and (v !~ '^\{' or r ->> 'message' like 'no flight detail called %');
+    d := d || coalesce(r ->> 'message', 'ACCEPTED') || ' | ';
+  end loop;
+  r := tests_keys.edit(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), null);
+  ok := ok and r ->> 'sqlstate' = '22023'
+           and (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1')) = v_before
+           and d like '%no flight detail called titel:%' and d like '%no flight detail called incident:%'
+           and d like '%no flight detail called site:%';
+  perform tests_keys.record('edit', 'K71- unknown details (gps_private, site, incident, started_at, typos) and non-objects: 22023 naming them, nothing changed', ok, d);
+end $$;
+
+-- K72 [edit] a key changes title, notes, tags and pilot, nothing else: not
+-- the GPS-private flag, aircraft, times, site, incident, session, who made
+-- it, its logs; and never deletes a flight
+do $$
+declare ok bool; r jsonb; v_before jsonb; v_log jsonb; n_flights bigint;
+        v_cols text[] := array['title', 'notes', 'pilot_id', 'updated_at'];
+begin
+  v_before := (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1'));
+  v_log := (select to_jsonb(fl) from public.flight_logs fl where fl.id = tests_keys.fid('le1'));
+  n_flights := (select count(*) from public.flights);
+  r := tests_keys.edit(tests_keys.key('all_oper'), tests_keys.fid('fe1'),
+         '{"title": "Everything", "notes": "All of it", "tags": ["kt-all"], "pilot": "Key Twin "}');
+  -- "Key Twin" is two people: refused whole, nothing written, no tag made
+  ok := r ->> 'sqlstate' = '22023' and not exists (select 1 from public.tags where name = 'kt-all')
+        and (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1')) = v_before;
+  r := tests_keys.edit(tests_keys.key('all_oper'), tests_keys.fid('fe1'),
+         jsonb_build_object('title', 'Everything', 'notes', 'All of it', 'tags', '["kt-all"]'::jsonb,
+                            'pilot', tests_keys.fid('ktw2')::text));
+  ok := ok and r -> 'changed' = '["title", "notes", "tags", "pilot"]'
+           and (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1')) - v_cols = v_before - v_cols
+           and (select to_jsonb(fl) from public.flight_logs fl where fl.id = tests_keys.fid('le1')) = v_log
+           and (select count(*) from public.flights) = n_flights
+           and (select gps_private from public.flights where id = tests_keys.fid('fe1'))
+           and (select incident::text || '/' || incident_notes from public.flights where id = tests_keys.fid('fe1')) = 'other/kept';
+  perform tests_keys.edit(tests_keys.key('ed_oper'), tests_keys.fid('fe1'),
+                          '{"title": "Hover test 3", "notes": "first notes", "tags": [], "pilot": "me"}');
+  perform tests_keys.record('edit', 'K72 only title/notes/tags/pilot change (one call, all four); GPS flag, aircraft, times, site, incident, logs untouched', ok,
+    coalesce(r::text, ''));
+end $$;
+
+-- K73 [edit] the trail and the audit: a call that changes something leaves
+-- one key_flight_edits row (key, owner, flight, the fields in order) and the
+-- audit trail has each change with the owner as actor; a call that changes
+-- nothing (or is refused) leaves no row, no audit and the same updated_at
+do $$
+declare ok bool; d text := ''; r jsonb; n0 bigint; a0 bigint; u0 timestamptz; e public.key_flight_edits;
+        fe uuid := tests_keys.fid('fe1'); ed text := tests_keys.key('ed_oper');
+begin
+  n0 := (select count(*) from public.key_flight_edits);
+  a0 := (select count(*) from public.audit_log);
+  u0 := (select updated_at from public.flights where id = fe);
+  r := tests_keys.edit(ed, fe, '{}');
+  ok := r -> 'changed' = '[]' and (r ->> 'updated_at')::timestamptz = u0;
+  r := tests_keys.edit(ed, fe, '{"title": " Hover test 3 ", "notes": "first notes", "tags": [], "pilot": "me",
+                                 "append_notes": null}');
+  ok := ok and r ->> 'sqlstate' = '22023';  -- notes and append_notes together
+  r := tests_keys.edit(ed, fe, '{"title": " Hover test 3 ", "notes": "first notes", "tags": [], "pilot": "me"}');
+  ok := ok and r -> 'changed' = '[]';
+  r := tests_keys.edit(ed, fe, '{"append_notes": "   ", "add_tags": [], "remove_tags": ["kt-none"]}');
+  ok := ok and r -> 'changed' = '[]';
+  r := tests_keys.edit(ed, fe, jsonb_build_object('title', repeat('x', 201)));
+  ok := ok and r ->> 'sqlstate' = '22023'
+           and (select count(*) from public.key_flight_edits) = n0
+           and (select count(*) from public.audit_log) = a0
+           and (select updated_at from public.flights where id = fe) = u0;
+  d := 'no-ops ok=' || ok;
+  r := tests_keys.edit(ed, fe, '{"title": "Trail test", "add_tags": ["kt-trail"]}');
+  select * into e from public.key_flight_edits order by id desc limit 1;
+  ok := ok and (select count(*) from public.key_flight_edits) = n0 + 1
+           and e.key_id = tests_keys.kid('ed_oper') and e.user_id = tests_keys.fid('oper') and e.flight_id = fe
+           and e.fields = '{title,tags}' and e.edited_at = now()
+           and (r ->> 'updated_at')::timestamptz > u0
+           and exists (select 1 from public.audit_log al
+                        where al.table_name = 'flights' and al.row_id = fe::text and al.action = 'UPDATE'
+                          and al.actor = tests_keys.fid('oper') and al.diff -> 'new' ->> 'title' = 'Trail test'
+                          and al.diff -> 'old' ->> 'title' = 'Hover test 3')
+           and exists (select 1 from public.audit_log al
+                        where al.table_name = 'tags' and al.action = 'INSERT' and al.actor = tests_keys.fid('oper')
+                          and al.diff ->> 'name' = 'kt-trail')
+           and exists (select 1 from public.audit_log al
+                        where al.table_name = 'flight_tags' and al.action = 'INSERT' and al.actor = tests_keys.fid('oper')
+                          and al.diff ->> 'flight_id' = fe::text);
+  d := d || ' row ' || coalesce(to_jsonb(e)::text, 'none');
+  perform tests_keys.edit(ed, fe, '{"title": "Hover test 3", "tags": []}');
+  perform tests_keys.record('edit', 'K73 a change: one trail row (key, owner, flight, fields), audit as the owner; no-ops and refusals: nothing', ok, d);
+end $$;
+
+-- K74 [edit-] key_flight_edits: admins read it all; other people see none of
+-- it (not even their own keys' rows), anon is refused; nobody writes it, not
+-- even an admin; it isn't in the generic audit trail
+do $$
+declare ok bool := true; d text := ''; who text; g bigint; n_all bigint; s_oper bigint; s_thomas bigint;
+        anon_state text := 'none';
+begin
+  n_all := (select count(*) from public.key_flight_edits);
+  g := (select max(id) from public.key_flight_edits);
+  perform tests_keys.impersonate(tests_keys.fid('oper'));
+  s_oper := (select count(*) from public.key_flight_edits);
+  perform tests_keys.impersonate(tests_keys.fid('thomas'));
+  s_thomas := (select count(*) from public.key_flight_edits);
+  perform tests_keys.impersonate_anon();
+  begin
+    perform count(*) from public.key_flight_edits;
+  exception when others then anon_state := sqlstate;
+  end;
+  perform tests_keys.unimpersonate();
+  foreach who in array array['oper', 'thomas'] loop
+    perform tests_keys.impersonate(tests_keys.fid(who));
+    begin
+      insert into public.key_flight_edits (key_id, user_id, flight_id, fields)
+      values (gen_random_uuid(), tests_keys.fid(who), tests_keys.fid('fe1'), '{title}');
+      ok := false; d := d || who || ' INSERTED; ';
+    exception when others then d := d || who || ' insert ' || sqlstate || '; ';
+    end;
+    begin
+      update public.key_flight_edits set fields = '{notes}' where id = g;
+      ok := false; d := d || who || ' UPDATED; ';
+    exception when others then d := d || who || ' update ' || sqlstate || '; ';
+    end;
+    begin
+      delete from public.key_flight_edits where id = g;
+      ok := false; d := d || who || ' DELETED; ';
+    exception when others then d := d || who || ' delete ' || sqlstate || '; ';
+    end;
+    perform tests_keys.unimpersonate();
+  end loop;
+  ok := ok and n_all > 0 and s_oper = 0 and s_thomas = n_all and anon_state = '42501'
+           and d !~ '(insert|update|delete) [^4]'
+           and (select count(*) from public.key_flight_edits) = n_all
+           and not exists (select 1 from public.audit_log where table_name = 'key_flight_edits')
+           and not exists (select 1 from pg_trigger where tgrelid = 'public.key_flight_edits'::regclass
+                                                     and not tgisinternal);
+  perform tests_keys.record('edit', 'K74- key_flight_edits: all for admins, none for others (own rows too), denied for anon; no client writes; not audited', ok,
+    format('oper %s admin %s/%s anon %s; %s', s_oper, s_thomas, n_all, anon_state, d));
+end $$;
+
+-- K75 [check-] a revoked or expired edit key stops at once (28000, the same
+-- words as any bad key) and changes nothing
+do $$
+declare ok bool; r1 jsonb; r2 jsonb; v_before jsonb := (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1'));
+begin
+  perform tests_keys.revoke_as('oper', tests_keys.kid('ed_rev'));
+  update public.upload_keys set expires_at = now() - interval '1 second' where id = tests_keys.kid('ed_exp');
+  r1 := tests_keys.edit(tests_keys.key('ed_rev'), tests_keys.fid('fe1'), '{"title": "revoked"}');
+  r2 := tests_keys.edit(tests_keys.key('ed_exp'), tests_keys.fid('fe1'), '{"title": "expired"}');
+  ok := r1 ->> 'sqlstate' = '28000' and r1 ->> 'message' = 'upload key not accepted' and r1 ->> 'hint' like 'It may be mistyped, revoked or expired.%'
+        and r2 ->> 'sqlstate' = '28000' and r2 ->> 'hint' like 'It may be mistyped, revoked or expired.%'
+        and (select to_jsonb(f) from public.flights f where f.id = tests_keys.fid('fe1')) = v_before;
+  perform tests_keys.record('check', 'K75- revoked or expired edit key: 28000, nothing changed', ok,
+    concat_ws(' | ', r1::text, r2::text));
+end $$;
+
+-- K76 [check+] the caller is back after key_update_flight, done or refused,
+-- and a call batched after it runs as the caller (as K12b, K49)
+do $$
+declare ok bool := true; d text := ''; u uuid; batched jsonb;
+begin
+  perform tests_keys.impersonate(tests_keys.fid('julius'));
+  perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{"title": "claims"}');
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || 'done->' || coalesce(u::text, 'NULL');
+  perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{}');
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' no-op->' || coalesce(u::text, 'NULL');
+  begin
+    perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{"titel": "x"}');
+  exception when others then null;
+  end;
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' refused->' || coalesce(u::text, 'NULL');
+  begin
+    perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe2'), '{"title": "x"}');
+  exception when others then null;
+  end;
+  u := auth.uid(); ok := ok and u = tests_keys.fid('julius'); d := d || ' not-yours->' || coalesce(u::text, 'NULL');
+  perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{"title": "Hover test 3"}');
+  batched := public.create_upload_key('kt batched3', null, '{edit}');
+  perform tests_keys.unimpersonate();
+  ok := ok and (select user_id from public.upload_keys where id = (batched ->> 'id')::uuid) = tests_keys.fid('julius')
+           and (select title from public.flights where id = tests_keys.fid('fe1')) = 'Hover test 3';
+  perform tests_keys.impersonate_anon();
+  perform public.key_update_flight(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{}');
+  u := auth.uid(); ok := ok and u is null; d := d || ' anon->' || coalesce(u::text, 'NULL');
+  perform tests_keys.unimpersonate();
+  perform tests_keys.record('check', 'K76+ caller back after key_update_flight, done, no-op or refused; batched call is the caller''s', ok, d);
+end $$;
+
+-- K77 [grants] key_update_flight: anon and authenticated, SECURITY DEFINER
+-- with search_path ''; its helpers and app.use_key: nobody but the owner;
+-- key_flight_edits: RLS, select for signed-in people only, its sequence
+-- nobody's; still one create_upload_key
+do $$
+declare ok bool := true; d text := ''; f text; r text; p text;
+begin
+  f := 'public.key_update_flight(text,uuid,jsonb)';
+  if not (has_function_privilege('anon', f, 'execute') and has_function_privilege('authenticated', f, 'execute'))
+     or has_function_privilege('service_role', f, 'execute') then
+    ok := false; d := d || f || ' grants; ';
+  end if;
+  foreach f in array array['app.key_detail_text(jsonb,text)', 'app.key_tag_names(jsonb,text)', 'app.use_key(text,text)'] loop
+    foreach r in array array['anon', 'authenticated', 'service_role'] loop
+      if has_function_privilege(r, f, 'execute') then
+        ok := false; d := d || r || ' can run ' || f || '; ';
+      end if;
+    end loop;
+  end loop;
+  if not (select bool_and(p2.prosecdef and p2.proconfig = array['search_path=""'])
+            from pg_proc p2
+           where p2.oid in ('public.key_update_flight(text,uuid,jsonb)'::regprocedure,
+                            'public.create_upload_key(text,timestamptz,text[])'::regprocedure,
+                            'public.key_list_logs(text,jsonb,text,integer)'::regprocedure)) then
+    ok := false; d := d || 'definer/search_path; ';
+  end if;
+  if (select count(*) from pg_proc p2 where p2.pronamespace = 'public'::regnamespace
+                                       and p2.proname in ('create_upload_key', 'key_update_flight')) <> 2 then
+    ok := false; d := d || 'overloads; ';
+  end if;
+  if not (select relrowsecurity from pg_class where oid = 'public.key_flight_edits'::regclass) then
+    ok := false; d := d || 'no RLS; ';
+  end if;
+  foreach p in array array['select', 'insert', 'update', 'delete', 'truncate', 'references', 'trigger'] loop
+    if has_table_privilege('anon', 'public.key_flight_edits', p) then
+      ok := false; d := d || 'anon ' || p || '; ';
+    end if;
+    if has_table_privilege('authenticated', 'public.key_flight_edits', p) <> (p = 'select') then
+      ok := false; d := d || 'authenticated ' || p || '; ';
+    end if;
+  end loop;
+  foreach r in array array['anon', 'authenticated'] loop
+    foreach p in array array['usage', 'select', 'update'] loop
+      if has_sequence_privilege(r, 'public.key_flight_edits_id_seq', p) then
+        ok := false; d := d || r || ' sequence ' || p || '; ';
+      end if;
+    end loop;
+  end loop;
+  perform tests_keys.record('grants', 'K77 key_update_flight anon+authenticated, definer, search_path ''''; helpers nobody; key_flight_edits RLS, select only, sequence nobody''s', ok, d);
+end $$;
+
+-- K78 [list+] key_list_logs gives each log's flight tags, sorted; [] for a
+-- flight without any
+do $$
+declare ok bool; r jsonb; e jsonb;
+begin
+  perform tests_keys.edit(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{"tags": ["kt-b", "KT-A"]}');
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), jsonb_build_object('flights', jsonb_build_array(tests_keys.fid('fe1'))));
+  e := r -> 'logs' -> 0;
+  ok := jsonb_array_length(r -> 'logs') = 1 and e ->> 'log_id' = tests_keys.fid('le1')::text
+        and e -> 'tags' = '["kt-a", "kt-b"]' and e ->> 'title' = 'Hover test 3';
+  perform tests_keys.edit(tests_keys.key('ed_oper'), tests_keys.fid('fe1'), '{"tags": []}');
+  r := tests_keys.list_logs(tests_keys.key('dl_oper'), jsonb_build_object('flights', jsonb_build_array(tests_keys.fid('fe1'))));
+  ok := ok and r -> 'logs' -> 0 -> 'tags' = '[]';
+  perform tests_keys.record('list', 'K78+ key_list_logs: each log''s flight tags, sorted; [] without', ok, coalesce(e::text, r::text));
 end $$;
 
 -- =============================================================================

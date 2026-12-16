@@ -26,8 +26,10 @@ import {
   type FlightLog,
   type FlightLogSummary,
   type FlightNote,
+  type Profile,
   type Site,
 } from '../lib/db';
+import { parseTagNames, setFlightTags, type FlightTagLink } from '../lib/tags';
 import { supabase } from '../lib/supabase';
 import {
   fmtDateTime,
@@ -56,7 +58,7 @@ interface FlightFull extends Flight {
   aircraft?: { id: string; serial: string; name: string | null; aircraft_types?: { name: string } | null } | null;
   sites?: { id: string; name: string } | null;
   user_profiles?: { name: string | null } | null;
-  flight_tags?: { tags: { name: string } | null }[];
+  flight_tags?: FlightTagLink[];
 }
 
 interface LogFull extends FlightLog {
@@ -71,6 +73,8 @@ const flight = ref<FlightFull | null>(null);
 const logs = ref<LogFull[]>([]);
 const notes = ref<(FlightNote & { user_profiles?: { name: string | null } | null })[]>([]);
 const sites = ref<Site[]>([]);
+// the Edit form's pilot choices: everyone, as on Quick Log
+const profiles = ref<Pick<Profile, 'id' | 'name'>[]>([]);
 const loading = ref(true);
 const error = ref('');
 const notice = ref('');
@@ -142,7 +146,7 @@ async function loadAll() {
       supabase
         .from('flights')
         .select(
-          '*, aircraft(id,serial,name,aircraft_types(name)), sites(id,name), user_profiles!flights_pilot_id_fkey(name), flight_tags(tags(name))',
+          '*, aircraft(id,serial,name,aircraft_types(name)), sites(id,name), user_profiles!flights_pilot_id_fkey(name), flight_tags(tag_id,tags(name))',
         )
         .eq('id', flightId.value)
         .limit(1),
@@ -168,10 +172,13 @@ async function loadAll() {
 onMounted(async () => {
   try {
     await loadAll();
-    sites.value = await selectRows<Site[]>(
-      supabase.from('sites').select('*').order('name'),
-      'load sites',
-    );
+    [sites.value, profiles.value] = await Promise.all([
+      selectRows<Site[]>(supabase.from('sites').select('*').order('name'), 'load sites'),
+      selectRows<Pick<Profile, 'id' | 'name'>[]>(
+        supabase.from('user_profiles').select('id,name').order('name'),
+        'load pilots',
+      ),
+    ]);
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e);
   } finally {
@@ -188,8 +195,11 @@ const editing = ref(false);
 const editForm = ref({
   title: '',
   site_id: '',
+  pilot_id: '',
   started_at: '',
   notes: '',
+  // comma-separated, as on Quick Log
+  tags: '',
   gps_private: true,
   incident: 'none' as FlightIncident,
   incident_notes: '',
@@ -208,10 +218,12 @@ function startEdit() {
   editForm.value = {
     title: flight.value.title ?? '',
     site_id: flight.value.site_id ?? '',
+    pilot_id: flight.value.pilot_id ?? '',
     started_at: flight.value.started_at
       ? toDatetimeLocal(new Date(flight.value.started_at))
       : '',
     notes: flight.value.notes ?? '',
+    tags: tagNames.value.join(', '),
     gps_private: flight.value.gps_private,
     incident: flight.value.incident ?? 'none',
     incident_notes: flight.value.incident_notes ?? '',
@@ -227,6 +239,7 @@ async function saveEdit() {
     await updateRow('flights', flight.value.id, {
       title: editForm.value.title.trim() || null,
       site_id: editForm.value.site_id || null,
+      pilot_id: editForm.value.pilot_id || null,
       started_at: fromDatetimeLocal(editForm.value.started_at),
       notes: editForm.value.notes.trim() || null,
       gps_private: editForm.value.gps_private,
@@ -238,6 +251,8 @@ async function saveEdit() {
           ? editForm.value.incident_notes.trim() || null
           : null,
     }, 'update flight');
+    // v3.0: tags too (src/lib/tags.ts), the way Quick Log makes them
+    await setFlightTags(flight.value.id, parseTagNames(editForm.value.tags), flight.value.flight_tags ?? []);
     editing.value = false;
     notice.value = 'Flight updated.';
     await loadAll();
@@ -590,6 +605,13 @@ function durationTitle(s: FlightLogSummary): string {
             type="datetime-local"
             hint="Optional — the log's own clock takes precedence once parsed"
           />
+          <AppInput
+            v-model="editForm.pilot_id"
+            as="select"
+            label="Pilot"
+            :options="[{ label: '—', value: '' }, ...profiles.map((p) => ({ label: p.name ?? p.id, value: p.id }))]"
+            data-test="pilot-select"
+          />
         </div>
         <div class="fc-edit__row">
           <AppInput
@@ -611,6 +633,13 @@ function durationTitle(s: FlightLogSummary): string {
           data-test="incident-notes"
         />
         <AppInput v-model="editForm.notes" as="textarea" label="Notes" />
+        <AppInput
+          v-model="editForm.tags"
+          label="Tags"
+          placeholder="auto, endurance, test (comma-separated)"
+          mono
+          data-test="tags-input"
+        />
         <AppInput v-model="editForm.gps_private" as="checkbox" label="GPS private" />
         <div class="fc-edit__actions">
           <AppButton type="submit" size="sm">Save</AppButton>
@@ -937,6 +966,13 @@ function durationTitle(s: FlightLogSummary): string {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 1rem;
+}
+
+/* phones: one field a row, so the start time and the pilot aren't cut short */
+@media (max-width: 640px) {
+  .fc-edit__row {
+    grid-template-columns: 1fr;
+  }
 }
 
 .fc-edit__actions {

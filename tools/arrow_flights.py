@@ -6,6 +6,7 @@ them down for review.
     python3 -I arrow_flights.py upload --cards            every mounted SD card's APM/LOGS
     python3 -I arrow_flights.py pull [filters] [options]  logs from the app into a folder
     python3 -I arrow_flights.py list [filters]            what pull would fetch
+    python3 -I arrow_flights.py edit --flight ID [details]  a flight's title, notes, tags, pilot
     python3 -I arrow_flights.py whoami                    the key's owner, scopes and aircraft
 
 upload: each log files itself under the aircraft linked to its flight
@@ -24,8 +25,14 @@ only where the key's owner may read them in the app; the others are reported,
 never swapped for the GPS-stripped copy. A second run fetches only what's
 missing.
 
+edit: set a flight's title (--title), notes (--notes, --append-notes, or
+--notes-file/--append-notes-file, '-' for stdin), tags (--tag replaces them,
+--add-tag/--remove-tag change some, --no-tags) and pilot (--pilot me, a
+name, a profile id, or none). upload takes the same flags for each flight it
+makes: --title works with any upload key, the rest need Edit flight details.
+
 The key: make one on your profile page (https://flights.arrowair.com/profile)
-with Upload logs, Download logs or both, and save it in
+with Upload logs, Download logs, Edit flight details, or a mix, and save it in
 ~/.config/arrow-flights/key (chmod 600; on Windows %APPDATA%\\arrow-flights\\key),
 or set FLIGHTS_KEY. The key, the storage tokens and the signed download links
 it gets are never printed.
@@ -70,7 +77,7 @@ try:
 except ImportError:  # not Windows
     msvcrt = None
 
-VERSION = "2.0"
+VERSION = "2.1"
 
 # Production. The anon key is the publishable one every browser gets: it's in
 # the web app's bundle on https://flights.arrowair.com (assets/index-*.js, the
@@ -107,6 +114,16 @@ URL_BATCH = 100
 PARAMS_BATCH = 50
 URL_SPARE_S = 120
 MAX_JOBS = 8
+
+# And for flight details (20261215220000_v30_edit_keys.sql): key_update_flight
+# takes a title of 200 characters at most, notes of 20,000, tag names of 1 to
+# 40 (lowercase, no commas or control characters), 10 tags on a flight.
+TITLE_MAX = 200
+NOTES_MAX = 20000
+TAG_MAX = 40
+TAGS_MAX = 10
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+UUID_IN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 # Transient trouble (a dropped connection, a timeout, a 502 from the edge) is
 # tried again after these many seconds; then the file fails and the next run
@@ -688,7 +705,8 @@ class Api:
             raise ConfigError(f"{self.host} refused the anon key ({message}); check --anon-key or "
                               "FLIGHTS_ANON_KEY")
         if status == 404 and code.startswith("PGRST"):
-            since = "v2.9" if fn in ("key_list_logs", "key_download_urls", "key_log_params") else "v2.6"
+            since = ("v3.0" if fn == "key_update_flight" else
+                     "v2.9" if fn in ("key_list_logs", "key_download_urls", "key_log_params") else "v2.6")
             raise ConfigError(f"{self.host} has no {fn}(): is it flight-tracking {since} or later? ({message})")
         raise ApiError(status, code, message, err.get("hint"))
 
@@ -861,6 +879,8 @@ class LogFile:
         self.via = None
         self.flight_id = self.log_id = None
         self.resumed = False
+        self.known_flight_id = None  # an earlier run's upload of it, from the state file
+        self.details = self.details_error = None  # key_update_flight's answer, or why it failed
 
     @property
     def board(self):
@@ -898,6 +918,13 @@ class Run:
         self.unmatched_ids = []
         self.sessions = {}
         self.handled = set()  # each file and problem once per run, however many passes
+        # --title and the other detail flags (arrow_flights.py upload only): the
+        # title goes with key_begin_upload, which any upload key may set; with
+        # an edit key everything also goes to key_update_flight after finish
+        self.details = getattr(args, "details", None)  # None: no detail flags
+        self.title = (self.details or {}).get("title")
+        self.can_edit = False  # the key has 'edit' (key_whoami, in go)
+        self.details_failed = 0
 
     # -- reporting ------------------------------------------------------------
     def settle(self, lf, outcome, message=""):
@@ -916,8 +943,18 @@ class Run:
                 detail += ", resumed"
             if message:
                 detail += f"; {message}"
+        if self.details is not None and outcome == "uploaded":
+            if lf.details_error:
+                detail += f"; details not set: {lf.details_error} (arrow_flights.py edit --flight {lf.flight_id})"
+            elif lf.details and lf.details.get("changed"):
+                detail += f"; {', '.join(lf.details['changed'])} set"
         line = f"{outcome:<13}  {lf.path}" + (f"  {detail}" if detail else "")
-        self.out.emit(line, lf.to_json(self.args.dry_run))
+        obj = lf.to_json(self.args.dry_run)
+        if self.details is not None:
+            obj.update(details=lf.details, details_error=lf.details_error)
+            if outcome == "already there" and not obj["flight_id"]:
+                obj["flight_id"] = lf.known_flight_id
+        self.out.emit(line, obj)
         if self.state and lf.sha256 and outcome != "would upload":
             self.state.remember(lf.path, outcome=outcome)
 
@@ -967,6 +1004,7 @@ class Run:
                 self.out.info(f"{lf.path}: checksum from the state file")
                 lf.sha256, lf.fc_uid, lf.fc_board, lf.gps_ms = (
                     known["sha256"], known.get("fc_uid"), known.get("fc_board"), known.get("gps_ms"))
+                lf.known_flight_id = known.get("flight_id")
                 return True
             started = time.monotonic()
             lf.sha256, head = read_log(lf.path)
@@ -1016,6 +1054,8 @@ class Run:
             "p_session_id": session,
             "p_allow_mismatch": bool(lf.via == "fallback" and self.args.force_aircraft),
         }
+        if self.title:
+            args["p_title"] = self.title
         try:
             begun = self.api.rpc("key_begin_upload", args)
         except KeyRefused:
@@ -1059,7 +1099,23 @@ class Run:
             return
         if self.state:
             self.state.remember(lf.path, flight_id=lf.flight_id)
+        self.set_details(lf)
         self.settle(lf, "uploaded")
+
+    def set_details(self, lf):
+        """The detail flags on the flight just uploaded, with an edit key (the
+        title went with key_begin_upload; here it also reaches a resumed
+        upload's flight). The log is up either way: a refusal here is
+        reported on its line and makes the run exit 1, never undoes it."""
+        if not self.details or not self.can_edit:
+            return
+        try:
+            lf.details = self.api.rpc("key_update_flight", {"p_flight_id": lf.flight_id, "p_details": self.details})
+        except KeyRefused:
+            raise
+        except (ApiError, NetError) as err:
+            lf.details_error = err.message if isinstance(err, ApiError) else str(err)
+            self.details_failed += 1
 
     def give_up(self, lf, message):
         """Tell the app the upload didn't finish, so the log says so; the next
@@ -1088,6 +1144,7 @@ class Run:
             return
 
         me = self.api.rpc("key_whoami")
+        self.can_edit = "edit" in ((me.get("key") or {}).get("scopes") or [])
         aircraft = me.get("aircraft") or []
         by_fc = {a["fc_uid"]: a for a in aircraft if a.get("fc_uid")}
         fallback = None
@@ -1102,7 +1159,7 @@ class Run:
         seen = set()
         for lf in todo:
             if lf.sha256 in known:
-                self.settle(lf, "already there")
+                self.settle(lf, "already there", self.unchanged_hint(lf))
                 continue
             if lf.sha256 in seen:
                 self.settle(lf, "already there", "same file as one above")
@@ -1122,6 +1179,13 @@ class Run:
         if self.state and not self.args.dry_run:
             self.state.save()
 
+    def unchanged_hint(self, lf):
+        """An 'already there' file's flight keeps its details: say how to set them."""
+        if self.details is None:
+            return ""
+        return ("details not set (it was on the app already): arrow_flights.py edit --flight "
+                + (lf.known_flight_id or "ID"))
+
     def summary(self, code):
         c = self.counts
         parts = []
@@ -1135,14 +1199,18 @@ class Run:
             parts.append(f"{c['empty']} empty")
         if c["too big"]:
             parts.append(f"{c['too big']} too big")
+        if self.details_failed:
+            parts.append(f"{self.details_failed} without their details")
         obj = {"summary": {k.replace(" ", "_"): v for k, v in c.items()}, "dry_run": self.args.dry_run,
                "exit": code}
+        if self.details is not None:
+            obj["summary"]["details_not_set"] = self.details_failed
         if self.args.dry_run:
             obj["summary"]["to_upload"] = self.would_upload
         self.out.emit(", ".join(parts), obj)
 
     def exit_code(self):
-        return 1 if self.counts["failed"] else 0
+        return 1 if self.counts["failed"] or self.details_failed else 0
 
 
 def pick_aircraft(aircraft, wanted):
@@ -1805,7 +1873,7 @@ def server_config(args):
     return api_url, anon
 
 
-COMMANDS = ("upload", "pull", "list", "whoami")
+COMMANDS = ("upload", "pull", "list", "edit", "whoami")
 SHIM = "flights_upload.py"  # v2.8's name: upload's arguments, its words
 
 
@@ -1842,6 +1910,30 @@ def _filters(p):
     g.add_argument("--limit", type=int, metavar="N", help="at most N logs, newest first")
 
 
+def _details(p, upload=False):
+    each = " on each flight it makes" if upload else ""
+    g = p.add_argument_group(
+        "flight details",
+        ("Set on each flight the upload makes (not on logs that were on the app already: use edit for those). "
+         "--title works with any upload key; the others need a key with Edit flight details.") if upload else
+        "Only what's given changes. A key edits flights its owner can edit signed in.")
+    g.add_argument("--title", metavar="TEXT", help=f"the title{each} (200 characters at most; '' clears it)")
+    notes = g.add_mutually_exclusive_group()
+    notes.add_argument("--notes", metavar="TEXT", help="the notes, replacing what's there ('' clears them)")
+    notes.add_argument("--notes-file", metavar="FILE", help="the notes from a UTF-8 text file ('-': stdin)")
+    notes.add_argument("--append-notes", metavar="TEXT",
+                       help="added after the notes, after a blank line (rather than replacing anyone's)")
+    notes.add_argument("--append-notes-file", metavar="FILE", help="the same, from a file ('-': stdin)")
+    g.add_argument("--tag", action="append", metavar="NAME",
+                   help="the flight's tags become these: repeat it or separate with commas (lowercased)")
+    g.add_argument("--add-tag", action="append", metavar="NAME", help="add a tag, keeping the others")
+    g.add_argument("--remove-tag", action="append", metavar="NAME", help="take a tag off")
+    g.add_argument("--no-tags", action="store_true", help="take every tag off")
+    g.add_argument("--pilot", metavar="WHO",
+                   help="me, a person's name as their profile has it, their profile id, or none (with a key: "
+                        "you, an admin or an operator of the aircraft)")
+
+
 def _upload_parser(prog, compat):
     p = argparse.ArgumentParser(
         prog=prog,
@@ -1868,6 +1960,23 @@ def _upload_parser(prog, compat):
                    help="macOS: a notification when logs were uploaded, failed or left unmatched")
     p.add_argument("-v", "--verbose", action="store_true", help="say what happens, step by step (stderr)")
     p.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    if not compat:
+        _details(p, upload=True)
+    return p
+
+
+def _edit_parser(prog):
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Set a flight's title, notes, tags or pilot with a key that has Edit flight details. "
+                    "Without detail flags it shows the flight's details and changes nothing.",
+        epilog="Exit 0: done (or nothing to change). 1: the app refused or failed (the line says why). "
+               "2: a key or config problem, a flag that doesn't work, or a key without Edit flight details.")
+    p.add_argument("--flight", required=True, metavar="ID",
+                   help="the flight's id: the end of its address in the app (the address itself works too)")
+    _details(p)
+    _common(p)
+    _output(p, "the flight's details after the edit, and what changed")
     return p
 
 
@@ -1916,11 +2025,11 @@ def parse_args(argv, prog="arrow_flights.py"):
     (flights_upload.py v2.8 took them that way, 'whoami' first included)."""
     compat = prog == SHIM
     if not compat and not argv:
-        print(f"usage: {prog} {{upload,pull,list,whoami}} ... (-h after a command for its options)\n\n"
+        print(f"usage: {prog} {{upload,pull,list,edit,whoami}} ... (-h after a command for its options)\n\n"
               + __doc__.split("\n\n", 1)[0], file=sys.stderr)
         raise SystemExit(2)
     if not compat and argv[0] in ("-h", "--help"):
-        print(f"usage: {prog} {{upload,pull,list,whoami}} ...\n\n{__doc__}")
+        print(f"usage: {prog} {{upload,pull,list,edit,whoami}} ...\n\n{__doc__}")
         raise SystemExit(0)
     if not compat and argv[0] == "--version":
         print(f"{prog} {VERSION}")
@@ -1953,16 +2062,160 @@ def parse_args(argv, prog="arrow_flights.py"):
     elif command == "list":
         p = _list_parser(sub)
         args = p.parse_args(rest)
+    elif command == "edit":
+        p = _edit_parser(sub)
+        args = p.parse_args(rest)
+        match = UUID_IN.search(args.flight)
+        if not match:
+            p.error("--flight takes the flight's id, like 0cddf652-…: the end of its address in the app")
+        args.flight = match.group(0).lower()
     else:
         args = _whoami_parser(sub, compat).parse_args(rest)
     if command in ("pull", "list") and args.limit is not None and args.limit < 1:
         p.error("--limit is 1 or more")
+    if command in ("upload", "edit") and not compat:
+        if args.tag and (args.add_tag or args.remove_tag or args.no_tags):
+            p.error("--tag sets the tags; --add-tag and --remove-tag change some, --no-tags takes them all off: "
+                    "give one way")
+        if args.no_tags and (args.add_tag or args.remove_tag):
+            p.error("--no-tags takes every tag off; leave out --add-tag and --remove-tag")
+        args.details = None
+        if any(getattr(args, n) is not None for n in ("title", "notes", "notes_file", "append_notes",
+                                                      "append_notes_file", "tag", "add_tag", "remove_tag",
+                                                      "pilot")) or args.no_tags:
+            args.details = {}  # read once the run starts (a notes file, stdin), in flight_details
     args.command = getattr(args, "command", command)
     args.compat = compat
     for name in ("dry_run", "notify", "state"):
         if not hasattr(args, name):
             setattr(args, name, None if name == "state" else False)
     return args
+
+
+# ---------------------------------------------------------------------------
+# Flight details (edit, and upload's detail flags)
+# ---------------------------------------------------------------------------
+def read_notes(path, flag):
+    """A notes file's text, or stdin's for '-': UTF-8 (a BOM dropped), else
+    the console's own encoding (Windows PowerShell 5 pipes in its code page)."""
+    try:
+        if path == "-":
+            data = sys.stdin.buffer.read() if hasattr(sys.stdin, "buffer") else sys.stdin.read().encode()
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
+    except OSError as err:
+        raise ConfigError(f"{flag} {path}: can't read it: {err.strerror or err}") from None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        enc = getattr(sys.stdin, "encoding", None) if path == "-" else None
+        try:
+            return data.decode(enc or "cp1252")
+        except (UnicodeDecodeError, LookupError):
+            raise ConfigError(f"{flag} {path}: not UTF-8 text") from None
+
+
+def tag_names(values, flag):
+    """--tag a --tag 'B, c' -> ['a', 'b', 'c']: trimmed and lowercased as the
+    app does, each once, 1 to 40 characters, no control characters."""
+    out = []
+    for value in values or []:
+        for name in value.split(","):
+            name = name.strip().lower()
+            if not name:
+                continue
+            if len(name) > TAG_MAX or CONTROL_CHARS.search(name):
+                raise ConfigError(f"{flag} {name!r}: a tag name is 1 to {TAG_MAX} characters, without control "
+                                  "characters")
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def flight_details(args):
+    """The detail flags as key_update_flight's p_details: only what was given.
+    What the app would refuse anyway (lengths, names, more than 10 tags) is
+    refused here, before anything is uploaded or changed."""
+    d = {}
+    if args.title is not None:
+        title = args.title.strip()
+        if len(title) > TITLE_MAX or CONTROL_CHARS.search(title):
+            raise ConfigError(f"--title is one line of {TITLE_MAX} characters at most")
+        d["title"] = title or None
+    notes = args.notes if args.notes is not None else (
+        read_notes(args.notes_file, "--notes-file") if args.notes_file is not None else None)
+    if notes is not None:
+        notes = notes.strip()
+        if len(notes) > NOTES_MAX:
+            raise ConfigError(f"notes are {NOTES_MAX:,} characters at most, not {len(notes):,}")
+        d["notes"] = notes or None
+    more = args.append_notes if args.append_notes is not None else (
+        read_notes(args.append_notes_file, "--append-notes-file") if args.append_notes_file is not None else None)
+    if more is not None:
+        if len(more.strip()) > NOTES_MAX:
+            raise ConfigError(f"notes are {NOTES_MAX:,} characters at most, not {len(more.strip()):,}")
+        d["append_notes"] = more
+    if args.tag is not None or args.no_tags:
+        d["tags"] = tag_names(args.tag, "--tag")
+        if len(d["tags"]) > TAGS_MAX:
+            raise ConfigError(f"a flight takes {TAGS_MAX} tags at most, not {len(d['tags'])}")
+    if args.add_tag is not None:
+        d["add_tags"] = tag_names(args.add_tag, "--add-tag")
+    if args.remove_tag is not None:
+        d["remove_tags"] = tag_names(args.remove_tag, "--remove-tag")
+    both = set(d.get("add_tags", [])) & set(d.get("remove_tags", []))
+    if both:
+        raise ConfigError(f"{', '.join(sorted(both))}: both --add-tag and --remove-tag")
+    if args.pilot is not None:
+        who = args.pilot.strip()
+        d["pilot"] = None if who.lower() in ("", "none") else who
+    return d
+
+
+def details_lines(d):
+    """key_update_flight's answer, a line per detail."""
+    notes = d.get("notes") or ""
+    first = notes.strip().splitlines()[0] if notes.strip() else ""
+    if len(first) > 60:
+        first = first[:59] + "…"
+    pilot = d.get("pilot") or {}
+    return [
+        f"  title   {d.get('title') or '-'}",
+        f"  notes   {len(notes):,} characters: {first}" if notes else "  notes   -",
+        f"  tags    {', '.join(d.get('tags') or []) or '-'}",
+        f"  pilot   {(pilot.get('name') or pilot.get('id')) if pilot else '-'}",
+    ]
+
+
+def edit_command(api, out, args):
+    details = flight_details(args) if args.details is not None else {}
+    got = api.rpc("key_update_flight", {"p_flight_id": args.flight, "p_details": details}) or {}
+    changed = got.get("changed") or []
+    outcome = "edited" if changed else "unchanged"
+    a = got.get("aircraft") or {}
+    what = ", ".join(changed) if changed else ("nothing to change" if details else "its details")
+    out.emit(f"{outcome:<10} {got.get('flight_id')}  {a.get('serial') or '?'}  {what}", dict(got, outcome=outcome))
+    if not out.json_mode:
+        for line in details_lines(got):
+            out.emit(line)
+    return 0
+
+
+def check_edit_scope(api, details):
+    """upload's detail flags other than --title need the key's 'edit' scope:
+    refused before anything is uploaded (exit 2)."""
+    if not set(details) - {"title"}:
+        return
+    me = api.rpc("key_whoami") or {}
+    scopes = (me.get("key") or {}).get("scopes") or ["upload"]
+    if "edit" not in scopes:
+        flags = ", ".join(f for f, keys in (("--notes", ("notes", "append_notes")),
+                                            ("--tag", ("tags", "add_tags", "remove_tags")),
+                                            ("--pilot", ("pilot",))) if set(keys) & set(details))
+        raise ConfigError(f"this key can't edit flight details (its scopes: {', '.join(scopes)}), so {flags} "
+                          f"can't be set: make a key with \"Edit flight details\" ticked on your profile page "
+                          f"({PROFILE_URL}). --title works with any upload key. Nothing was uploaded.")
 
 
 # ---------------------------------------------------------------------------
@@ -1981,8 +2234,11 @@ def whoami(api, out, compat=False):
         out.emit(f"scopes    {', '.join(scopes)}")
     out.emit(f"owner     {owner.get('name') or owner.get('id')}")
     out.emit(f"server    {api.base}")
+    if "edit" in scopes and not compat:
+        out.emit("edits     title, notes, tags and pilot of flights the owner can edit")
     if "upload" not in scopes:
-        out.emit("aircraft  none to upload to: this key only downloads")
+        out.emit("aircraft  none to upload to: "
+                 + ("this key only downloads" if scopes == ["download"] else "this key doesn't upload"))
         return 0
     aircraft = me.get("aircraft") or []
     if not aircraft:
@@ -2060,6 +2316,12 @@ def _main(args, out, holder):
             return whoami(api, out, compat=args.compat)
         if args.command == "list":
             return list_command(api, out, args)
+        if args.command == "edit":
+            return edit_command(api, out, args)
+        if getattr(args, "details", None) is not None:
+            # read the notes once (stdin), check every flag, then the scope: all before any file
+            args.details = flight_details(args)
+            check_edit_scope(api, args.details)
         if args.command == "pull":
             run = Pull(args, out, api)
             code = run.go()
@@ -2097,7 +2359,7 @@ def _main(args, out, holder):
     except NetError as err:
         message, code = str(err), 1
     except ApiError as err:
-        message, code = f"the server said: {err.message}", 1
+        message, code = f"the server said: {err.message}" + (f" ({err.hint})" if err.hint else ""), 1
     except KeyboardInterrupt:
         message, code = "interrupted", 1
     except Exception as err:  # noqa: BLE001 - said scrubbed, never as a traceback

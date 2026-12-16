@@ -26,7 +26,8 @@ describe('docs served by the app', () => {
     const agents = read('docs/agents.md');
     for (const words of ['A person makes the key and scopes it', 'The key is a secret',
       'Download links are secrets for 10 minutes', 'key_list_logs', 'key_download_urls', 'key_log_params',
-      '500 logs per', '100 ids per', '400 MB per log']) {
+      '500 logs per', '100 ids per', '400 MB per log', 'key_update_flight', 'Change only what your person asked',
+      'append_notes']) {
       expect(agents).toContain(words);
     }
   });

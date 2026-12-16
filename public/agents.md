@@ -1,15 +1,18 @@
 # Arrow flight logs for agents and scripts
 
 How a script or an AI agent uploads and pulls flight logs on
-[flights.arrowair.com](https://flights.arrowair.com) with a key. People's
+[flights.arrowair.com](https://flights.arrowair.com) with a key, and sets a
+flight's title, notes, tags and pilot. People's
 how-to: [docs/keys.md](https://github.com/Arrow-air/flight-tracking/blob/main/docs/keys.md).
 This page is also at https://flights.arrowair.com/agents.md.
 
 ## Ground rules
 
 - **A person makes the key and scopes it**, on their profile page: Upload logs,
-  Download logs or both, and an expiry. An agent reviewing logs needs only
-  Download logs. An agent never makes, widens or shares keys.
+  Download logs, Edit flight details, in any mix, and an expiry. An agent
+  reviewing logs needs only Download logs; one that logs a person's flights
+  wants Upload logs and Edit flight details. An agent never makes, widens or
+  shares keys.
 - **The key is a secret.** Read it from its file (`~/.config/arrow-flights/key`,
   mode 600; `%APPDATA%\arrow-flights\key` on Windows) or the `FLIGHTS_KEY`
   environment variable. Keep it out of URLs, prompts, chat, logs, issues and
@@ -26,6 +29,11 @@ This page is also at https://flights.arrowair.com/agents.md.
   the GPS-stripped copy.
 - **Download links are secrets for 10 minutes.** Ask for them right before
   downloading, use them once, don't log or pass them on.
+- **Change only what your person asked.** With Edit flight details, set the
+  title, notes, tags and pilot your person gave you, on the flights they meant.
+  Other people write notes too: add yours with `append_notes` rather than
+  replacing theirs, unless your person asked for that. Name the pilot `"me"`
+  (the key's owner) only when your person flew it; never guess a pilot.
 - Be gentle: a few downloads at a time (the CLI's `--jobs` is 3 by default, 8
   at most), and page with the cursor instead of asking for everything again.
 
@@ -42,6 +50,8 @@ python3 -I arrow_flights.py list --aircraft 223040001 --since 2026-12-01 --json
 python3 -I arrow_flights.py pull --aircraft 223040001 --since 2026-12-01 --params --json --out ./logs
 python3 -I arrow_flights.py pull --flight <flight id> --raw --json --out ./logs
 python3 -I arrow_flights.py upload --json path/to/logs
+python3 -I arrow_flights.py upload --json --title "Endurance run 3" --tag auto --tag endurance --pilot me path/to/00000120.BIN
+python3 -I arrow_flights.py edit --json --flight <flight id> --append-notes-file notes.md --add-tag crash
 ```
 
 Filters for `list` and `pull` (each one given must match; a repeated one matches
@@ -61,6 +71,21 @@ metadata (as `key_list_logs` gives it) plus `variant`, `path` (relative to
 second run fetches only what's missing or changed, and raw files are checked
 against the app's sha256 after every download. Files arrive as `.part` and are
 renamed when complete.
+
+`edit --flight ID` (the flight's id, or its address in the app) sets what its
+flags give: `--title TEXT`, `--notes TEXT` or `--notes-file FILE` (replace),
+`--append-notes TEXT` or `--append-notes-file FILE` (add after a blank line;
+`-` reads stdin), `--tag NAME` (the tags become these; repeat it or separate
+with commas), `--add-tag NAME`, `--remove-tag NAME`, `--no-tags`, `--pilot
+me|NAME|ID|none`. Without flags it shows the flight's details. With `--json`
+it prints `key_update_flight`'s answer (below) plus `"outcome": "edited"` or
+`"unchanged"`. `upload` takes the same flags for each flight it makes:
+`--title` goes with the upload (any upload key), the rest go to
+`key_update_flight` once the log is in, and need Edit flight details: without
+it the run stops before uploading anything (exit 2). A log that was on the app
+already keeps its flight's details; its line says so. `upload --json` lines
+then carry `details` (the answer) and `details_error`; a flight whose details
+couldn't be set makes the run exit 1, its log uploaded all the same.
 
 With `--json`, every command prints JSON lines: one object per item, then a
 summary. `pull`'s items:
@@ -115,8 +140,9 @@ echo '{}' | rpc key_whoami
                "fc_uid": "003D004A 33335101 31313837"}]}
 ```
 
-Any key. `aircraft`: the ones the owner can upload to (not retired), with their
-flight controller IDs.
+Any key. `scopes`: `upload`, `download`, `edit`, as the person ticked them.
+`aircraft`: the ones the owner can upload to (not retired), with their flight
+controller IDs.
 
 ### key_list_logs (download)
 
@@ -147,7 +173,7 @@ Reply, newest flight first (by its start, or when it was made if it has none):
    "log_id": "…", "flight_id": "…",
    "aircraft": {"id": "…", "serial": "223040001", "name": null, "type": "Quiver", "status": "active"},
    "started_at": "2026-12-03T15:02:11+00:00", "title": "00000209.BIN", "notes": null,
-   "pilot": "Erick", "site": "Fort Davis ranch", "duration_s": 742.5,
+   "pilot": "Erick", "site": "Fort Davis ranch", "tags": ["auto", "endurance"], "duration_s": 742.5,
    "battery": {"mah_used": 4210.3, "volt_min": 44.12, "sag_v": 3.1}, "health_score": 92,
    "fc_uid": "003D004A 33335101 31313837", "fc_board": "Pixhawk6C", "file_name": "00000209.BIN",
    "status": "parsed", "uploaded_at": "2026-12-03T16:10:44+00:00", "gps_private": true,
@@ -158,7 +184,8 @@ Reply, newest flight first (by its start, or when it was made if it has none):
 
 `next_cursor` is null on the last page; pass it back as `p_cursor` (with the
 same filter) for the next. `can_raw` says whether the owner may have this log
-raw; `sanitized` whether its GPS-stripped copy exists.
+raw; `sanitized` whether its GPS-stripped copy exists; `tags` are the flight's,
+sorted.
 
 ### key_download_urls (download)
 
@@ -204,6 +231,50 @@ echo '{"p_log_ids": ["<log id>"]}' | rpc key_log_params
 
 Up to 100 ids. The parameters the parser read from the log, name to value.
 
+### key_update_flight (edit)
+
+```sh
+echo '{"p_flight_id": "<flight id>", "p_details": {"title": "Endurance run 3", "append_notes": "Auto mission, 14 min.",
+       "add_tags": ["auto", "endurance"], "pilot": "me"}}' | rpc key_update_flight
+```
+```json
+{"flight_id": "…", "aircraft": {"id": "…", "serial": "223040002", "name": null},
+ "started_at": "2026-12-15T23:02:11+00:00", "title": "Endurance run 3", "notes": "Auto mission, 14 min.",
+ "tags": ["auto", "endurance"], "pilot": {"id": "…", "name": "Erick"},
+ "updated_at": "2026-12-15T23:20:05.120+00:00", "changed": ["title", "notes", "tags", "pilot"]}
+```
+
+Sets some of a flight's details; a detail left out stays as it is:
+
+| Detail | Value |
+| --- | --- |
+| `title` | string, trimmed, 200 characters at most, one line; `""` or null clears it |
+| `notes` | string, replaces the notes; `""` or null clears them |
+| `append_notes` | string, added after a blank line (not with `notes`); not added again when it's already the last paragraph, so a retried call is safe |
+| `tags` | list of names: the flight's tags become these; `[]` clears them |
+| `add_tags`, `remove_tags` | lists of names to add and to take off (not with `tags`) |
+| `pilot` | `"me"` (the key's owner), a profile id, a profile name (exact, any case, one person), or null / `"none"` |
+
+Tag names are trimmed and lowercased (as the app's forms do), 1 to 40
+characters, no commas or control characters; a tag nobody has used yet is
+made. A flight takes 10 tags at most (taking tags off is always fine), notes
+20,000 characters. The flight has to be one the owner can edit signed in: on
+an aircraft they operate, or any if they're an admin. The pilot, through a
+key, can be only the owner, an admin, or an operator of the flight's aircraft,
+or nobody: a pilot can open the flight's raw log even when it's GPS-private.
+Nothing else changes: not GPS-private, the aircraft, times, site, incident or
+logs, and nothing is deleted. Any other detail is an error, not ignored.
+
+The answer is the flight's details after the call; `changed` lists what
+changed, `[]` when nothing did (then nothing was written, `updated_at` is as
+it was). Every call that changes something is recorded with the key, its
+owner and the fields (`key_flight_edits`, for admins), and the app's audit
+trail has the old and new values. Refusals: `22023` for a malformed or
+unknown detail, a name that's no one or more than one person, a bad id, a
+limit; `P0001` for "that flight isn't one you can edit" and a pilot a key
+can't name (the `hint` says who can); `28000` for a key without Edit flight
+details.
+
 ### Uploading (upload)
 
 The CLI's `upload` does all of this, resumes, and files each log by its
@@ -213,15 +284,17 @@ flight controller; use it unless you have a reason not to. The steps:
    ones already on the app.
 2. `key_begin_upload` `{"p_aircraft_id", "p_file_name", "p_checksum", "p_size_bytes",
    "p_started_at", "p_fc_uid", "p_fc_board", "p_session_id", "p_title",
-   "p_allow_mismatch"}`: makes the flight and the log, and returns `log_id`,
-   `object_path`, `token` (good for 2 hours, for that one file), `put_path`,
-   `tus_path`.
+   "p_allow_mismatch"}`: makes the flight (titled `p_title`, else the file
+   name) and the log, and returns `flight_id`, `log_id`, `object_path`, `token`
+   (good for 2 hours, for that one file), `put_path`, `tus_path`.
 3. Send the bytes: tus to `tus_path` in 6 MB chunks with header
    `x-signature: <token>` (metadata `bucketName flight-logs`, `objectName
    <object_path>`), or one `PUT <put_path>` for a small file.
 4. `key_finish_upload` `{"p_log_id"}` queues it for the parser, or
    `key_fail_upload` `{"p_log_id", "p_error"}` says it didn't finish (beginning
    the same file again resumes it).
+5. With Edit flight details, `key_update_flight` on `flight_id` for the notes,
+   tags and pilot.
 
 Only `.bin` logs, 400 MB at most.
 
@@ -231,11 +304,12 @@ Refusals come back as PostgREST errors, `{"code", "message", "hint"}`:
 
 | HTTP | code | Means |
 | --- | --- | --- |
-| 403 | `28000` | the key isn't accepted: mistyped, revoked, expired, or its owner is gone; or it lacks the scope, and the `hint` says which ("This key can't download logs (its scopes: upload)…"). Stop and tell its owner. |
-| 400 | `22023` | a malformed argument: an unknown filter, aircraft or type, a bad time, too many ids, a bad cursor |
+| 403 | `28000` | the key isn't accepted: mistyped, revoked, expired, or its owner is gone; or it lacks the scope, and the `hint` says which ("This key can't download logs (its scopes: upload)…", "This key can't edit flight details…"). Stop and tell its owner. |
+| 400 | `22023` | a malformed argument: an unknown filter, aircraft, type or flight detail, a bad time, too many ids, a bad cursor, a detail over its limit, a pilot name that's no one or several people |
 | 409 | `23505` | (upload) the log is already on the app |
-| 400 | `P0001`, `P0002` | other refusals, in words |
-| 404 | `PGRST202` | no such function: the server is older than v2.9 |
+| 400 | `P0001` | other refusals, in words: an aircraft or flight the owner can't write, a pilot a key can't name (see `hint`) |
+| 500 | `P0002` | (upload) `key_finish_upload` or `key_fail_upload` for an upload this key didn't start: don't retry it |
+| 404 | `PGRST202` | no such function: the server is older than v2.9 (`key_update_flight`: v3.0) |
 | 429, 5xx | | try again after a pause |
 
 ## Limits
@@ -244,4 +318,6 @@ Refusals come back as PostgREST errors, `{"code", "message", "hint"}`:
   `key_log_params` call.
 - Download links last 600 seconds; upload tokens 2 hours.
 - 400 MB per log.
+- Flight details: a title of 200 characters, notes of 20,000, 10 tags of 1 to
+  40 characters per flight.
 - 20 active keys per person.

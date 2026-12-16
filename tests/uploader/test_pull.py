@@ -544,7 +544,7 @@ class TestShim(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", "-B", TOOL], capture_output=True, text=True, encoding="utf-8",
                            timeout=60)
         self.assertEqual(p.returncode, 2)
-        self.assertIn("{upload,pull,list,whoami}", p.stderr)
+        self.assertIn("{upload,pull,list,edit,whoami}", p.stderr)
         for args, words in ((["pull", "--help"], "--raw"), (["list", "-h"], "--uploaded-since"),
                             (["upload", "-h"], "--cards"), (["--version"], af.VERSION)):
             p = subprocess.run([sys.executable, "-I", "-B", TOOL, *args], capture_output=True, text=True,

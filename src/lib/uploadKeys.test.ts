@@ -48,6 +48,7 @@ import {
   listAllKeys,
   listMyKeys,
   revokeUploadKey,
+  SCOPE_LABELS,
   scopesFrom,
   scopeText,
 } from './uploadKeys';
@@ -147,8 +148,19 @@ describe('createUploadKey', () => {
   });
 
   it('refuses a key that may do nothing, without calling the database', async () => {
-    await expect(createUploadKey('nothing', '1y', [])).rejects.toThrow(/Upload logs, Download logs or both/);
+    await expect(createUploadKey('nothing', '1y', [])).rejects.toThrow(
+      /Upload logs, Download logs and Edit flight details/,
+    );
     expect(state.calls.rpc).toBeUndefined();
+  });
+
+  it('sends edit with the others (v3.0)', async () => {
+    state.next = {
+      data: { id: 'k3', key: 'aft_z', name: 'Erick PC agent', prefix: 'aft_z', scopes: ['upload', 'edit'], created_at: '', expires_at: null },
+      error: null,
+    };
+    await createUploadKey('Erick PC agent', '1y', ['upload', 'edit']);
+    expect((state.calls.rpc[0][1] as { p_scopes: string[] }).p_scopes).toEqual(['upload', 'edit']);
   });
 
   it('refuses an empty or long name without calling the database', async () => {
@@ -179,7 +191,18 @@ describe('scopes', () => {
     expect(scopesFrom({ upload: false, download: false })).toEqual([]);
   });
 
+  it('scopesFrom: edit last, alone or with the others', () => {
+    expect(scopesFrom({ upload: false, download: false, edit: true })).toEqual(['edit']);
+    expect(scopesFrom({ upload: true, download: true, edit: true })).toEqual(['upload', 'download', 'edit']);
+    expect(scopesFrom({ upload: true, download: false, edit: true })).toEqual(['upload', 'edit']);
+  });
+
+  it('the edit scope is labelled the way the profile page ticks it', () => {
+    expect(SCOPE_LABELS.edit).toBe('Edit flight details');
+  });
+
   it('scopeText: a key without scopes uploads', () => {
+    expect(scopeText(['upload', 'download', 'edit'])).toBe('upload, download, edit');
     expect(scopeText(['upload', 'download'])).toBe('upload, download');
     expect(scopeText(['download'])).toBe('download');
     expect(scopeText(undefined)).toBe('upload');

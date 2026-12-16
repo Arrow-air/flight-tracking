@@ -1,7 +1,8 @@
 """A stand-in for the app's API, enough of it for tools/arrow_flights.py:
 the key_* functions (PostgREST answers and error shapes, after
-supabase/migrations/20261211130000_v26_upload_keys.sql and
-20261211150000_v29_download_keys.sql), storage's tus endpoint and its signed
+supabase/migrations/20261211130000_v26_upload_keys.sql,
+20261211150000_v29_download_keys.sql and 20261215220000_v30_edit_keys.sql),
+storage's tus endpoint and its signed
 download links. It runs on 127.0.0.1 in a thread and records every request,
 so the tests can check what the tool sent and where (the key only in JSON
 bodies, the storage token only in x-signature headers, a download link's
@@ -27,6 +28,10 @@ Pulling (add_log puts logs on the app):
   invalid_links_once how many signed GETs answer 400 InvalidSignature as if
                      the token were bad (with echo_secrets, repeating it)
   list_errors        p_filter keys -> (HTTP status, PostgREST error body)
+Editing (key_update_flight, on flights uploads made or add_flight added):
+  edit_status_once   list of HTTP statuses the next key_update_flight calls
+                     get (before anything changes), one each
+  edit_errors        flight id -> (HTTP status, PostgREST error body)
 """
 import base64
 import hashlib
@@ -77,6 +82,9 @@ class FakeApi:
         self.corrupt = set()
         self.invalid_links_once = 0
         self.list_errors = {}
+        self.flights = {}  # flight id -> {title, notes, tags, pilot} (uploads and add_flight)
+        self.edit_status_once = []
+        self.edit_errors = {}
         self.server = None
 
     # -- life ------------------------------------------------------------------
@@ -152,6 +160,7 @@ class FakeApi:
 
     UPLOAD_FNS = ("key_known_checksums", "key_begin_upload", "key_finish_upload", "key_fail_upload")
     DOWNLOAD_FNS = ("key_list_logs", "key_download_urls", "key_log_params")
+    EDIT_FNS = ("key_update_flight",)
 
     def rpc(self, h, fn, body):
         try:
@@ -160,7 +169,12 @@ class FakeApi:
             return h._send(400, {"code": "PGRST102", "message": "Empty or invalid json"})
         if args.get("p_key") != self.key or self.revoked:
             return self._err(h, 403, "28000", "upload key not accepted", args)
-        need = "upload" if fn in self.UPLOAD_FNS else "download" if fn in self.DOWNLOAD_FNS else None
+        need = ("upload" if fn in self.UPLOAD_FNS else "download" if fn in self.DOWNLOAD_FNS else
+                "edit" if fn in self.EDIT_FNS else None)
+        if need == "edit" and need not in self.scopes:
+            return h._send(403, {"code": "28000", "message": "upload key not accepted", "details": None,
+                                 "hint": f"This key can't edit flight details (its scopes: {', '.join(self.scopes)}). "
+                                         "Make a key with \"Edit flight details\" ticked on your profile page."})
         if need and need not in self.scopes:
             return h._send(403, {"code": "28000", "message": "upload key not accepted", "details": None,
                                  "hint": f"This key can't {need} logs (its scopes: {', '.join(self.scopes)}). "
@@ -218,6 +232,7 @@ class FakeApi:
                    "size": args["p_size_bytes"], "object_path": f"{flight_id}/{checksum[:12]}_{name}",
                    "args": args, "error": None}
             self.logs[log_id] = row
+            self.add_flight(flight_id, title=(args.get("p_title") or "").strip() or name)
         row["status"], row["begins"] = "uploading", row.get("begins", 0) + 1
         if name in self.object_exists and row["object_path"] not in self.objects:
             self.objects[row["object_path"]] = b"\0" * row["size"]
@@ -303,9 +318,80 @@ class FakeApi:
             return h._send(204, None, {"Upload-Offset": str(len(up["data"])), "Tus-Resumable": "1.0.0"})
 
 
+    # -- editing --------------------------------------------------------------------
+    OWNER = {"id": "33333333-3333-3333-3333-333333333333", "name": "Operator Test"}
+    PEOPLE = {"operator test": OWNER, "thomas": {"id": "11111111-1111-1111-1111-111111111111", "name": "Thomas"}}
+    OUTSIDERS = {"julius": "Julius"}
+    DETAILS = ("title", "notes", "append_notes", "tags", "add_tags", "remove_tags", "pilot")
+
+    def add_flight(self, flight_id=None, title=None, notes=None, tags=(), pilot=None):
+        flight_id = flight_id or str(uuid.uuid4())
+        self.flights[flight_id] = {"title": title, "notes": notes, "tags": sorted(tags), "pilot": pilot,
+                                   "updated": 0}
+        return flight_id
+
+    def rpc_key_update_flight(self, h, args):
+        if self.edit_status_once:
+            status = self.edit_status_once.pop(0)
+            return self._err(h, status, "PGRST000" if status >= 500 else "P0001", f"HTTP {status} for a test")
+        d, fid = args.get("p_details"), args.get("p_flight_id")
+        if not isinstance(d, dict):
+            return self._err(h, 400, "22023", "p_details is a JSON object")
+        bad = sorted(set(d) - set(self.DETAILS))
+        if bad:
+            return self._err(h, 400, "22023", f"no flight detail called {', '.join(bad)}: {', '.join(self.DETAILS)}")
+        if fid in self.edit_errors:
+            status, err = self.edit_errors[fid]
+            return self._err(h, status, err.get("code", "P0001"), err["message"], args)
+        f = self.flights.get(fid)
+        if f is None:
+            return h._send(400, {"code": "P0001", "message": "that flight isn't one you can edit", "details": None,
+                                 "hint": "A key edits flights its owner can edit signed in."})
+        new = dict(f, tags=list(f["tags"]))
+        if "title" in d:
+            new["title"] = (d["title"] or "").strip() or None
+        if "notes" in d:
+            new["notes"] = (d["notes"] or "").strip() or None
+        more = (d.get("append_notes") or "").strip()
+        if more:
+            had = (f["notes"] or "").rstrip()
+            new["notes"] = more if not had else had if had == more or had.endswith("\n\n" + more) else \
+                f"{had}\n\n{more}"
+        norm = lambda xs: [x.strip().lower() for x in (xs or [])]  # noqa: E731
+        if "tags" in d:
+            new["tags"] = sorted(set(norm(d["tags"])))
+        new["tags"] = sorted((set(new["tags"]) | set(norm(d.get("add_tags")))) - set(norm(d.get("remove_tags"))))
+        if len(new["tags"]) > 10:
+            return self._err(h, 400, "22023", f"a flight takes 10 tags at most; this would give it {len(new['tags'])}")
+        if "pilot" in d:
+            who = (d["pilot"] or "none").strip()
+            if who.lower() == "none":
+                new["pilot"] = None
+            elif who.lower() == "me":
+                new["pilot"] = dict(self.OWNER)
+            elif who.lower() in self.PEOPLE:
+                new["pilot"] = dict(self.PEOPLE[who.lower()])
+            elif who.lower() in self.OUTSIDERS:
+                return h._send(400, {"code": "P0001", "details": None,
+                                     "message": f'"{self.OUTSIDERS[who.lower()]}" can\'t be made this flight\'s pilot with a key',
+                                     "hint": "With a key, the pilot is the key's owner (\"me\"), an admin, an operator "
+                                             "of the flight's aircraft, or nobody."})
+            else:
+                return self._err(h, 400, "22023", f'nobody on the app is called "{who}"')
+        changed = [k for k in ("title", "notes", "tags", "pilot") if new[k] != f[k]]
+        if changed:
+            new["updated"] = f["updated"] + 1
+            self.flights[fid] = new
+        cur = self.flights[fid]
+        return h._send(200, {
+            "flight_id": fid, "aircraft": {"id": "a1", "serial": "Q-0001", "name": "Quiver 1"},
+            "started_at": None, "title": cur["title"], "notes": cur["notes"], "tags": cur["tags"],
+            "pilot": cur["pilot"], "updated_at": f"2026-12-15T00:00:{cur['updated']:02d}+00:00", "changed": changed})
+
     # -- pulling --------------------------------------------------------------------
     def add_log(self, serial, file_name, started_at, raw=b"", sanitized=None, can_raw=True, status="parsed",
-                aircraft_type=QUIVER, gps_private=True, params=None, fc_uid=None, uploaded_at=None, log_id=None):
+                aircraft_type=QUIVER, gps_private=True, params=None, fc_uid=None, uploaded_at=None, log_id=None,
+                tags=()):
         """A log on the app as key_list_logs describes it, with its bytes in
         storage. sanitized=None: no GPS-stripped copy. Newest first."""
         log_id = log_id or str(uuid.uuid4())
@@ -321,6 +407,7 @@ class FakeApi:
             "aircraft": {"id": "ac-" + serial, "serial": serial, "name": None, "type": aircraft_type,
                          "status": "active"},
             "started_at": started_at, "title": file_name, "notes": None, "pilot": None, "site": None,
+            "tags": sorted(tags),
             "duration_s": 61.5, "battery": {"mah_used": 1000, "volt_min": 22.0, "sag_v": 1.1}, "health_score": 90,
             "fc_uid": fc_uid, "fc_board": "Pixhawk6C" if fc_uid else None, "file_name": file_name,
             "status": status, "uploaded_at": uploaded_at or started_at, "gps_private": gps_private,

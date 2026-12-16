@@ -1,12 +1,14 @@
 <script setup lang="ts">
 /**
- * Keys on /profile (v2.6 upload keys, v2.9 scopes): make a key for a card
- * reader, a companion computer, a script or an agent, see your keys, revoke
- * one. The key is shown once, right after it's made; the database only keeps
- * its hash. What a key can do is decided in the database
+ * Keys on /profile (v2.6 upload keys, v2.9 scopes, v3.0 edit): make a key
+ * for a card reader, a companion computer, a script or an agent, see your
+ * keys, revoke one. The key is shown once, right after it's made; the
+ * database only keeps its hash. What a key can do is decided in the database
  * (src/lib/uploadKeys.ts): with Upload logs, add logs as you to aircraft you
- * can write; with Download logs, read logs the way you can signed in. It
- * never signs in. docs/keys.md (the link here) says how to use one.
+ * can write; with Download logs, read logs the way you can signed in; with
+ * Edit flight details, set the title, notes, tags and pilot of flights you
+ * can edit. It never signs in. docs/keys.md (the link here) says how to use
+ * one.
  */
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import AlertBanner from './AlertBanner.vue';
@@ -44,7 +46,10 @@ const name = ref('');
 const expiry = ref<KeyExpiry>('1y');
 const canUpload = ref(true);
 const canDownload = ref(false);
-const scopes = computed(() => scopesFrom({ upload: canUpload.value, download: canDownload.value }));
+const canEdit = ref(false);
+const scopes = computed(() =>
+  scopesFrom({ upload: canUpload.value, download: canDownload.value, edit: canEdit.value }),
+);
 const creating = ref(false);
 /** The key just made: on screen until dismissed, never again. */
 const fresh = ref<NewUploadKey | null>(null);
@@ -154,7 +159,8 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
     <div class="keys__body">
       <p class="keys__intro">
         A key lets a card reader, a companion computer, a script or an AI agent
-        upload or download logs as you. It can't sign in or change your account.
+        upload or download logs as you, or fill in a flight's details. It can't
+        sign in or change your account.
         <a :href="KEYS_GUIDE_URL" target="_blank" rel="noopener" data-test="keys-guide">How to use a key</a>
       </p>
 
@@ -208,6 +214,16 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
             :disabled="creating || atLimit"
             data-test="key-scope-download"
           />
+          <div class="keys__scope">
+            <AppInput
+              v-model="canEdit"
+              as="checkbox"
+              label="Edit flight details"
+              :disabled="creating || atLimit"
+              data-test="key-scope-edit"
+            />
+            <span class="keys__hint">title, notes, tags and pilot of flights you can edit</span>
+          </div>
         </div>
         <AppButton
           type="submit"
@@ -273,7 +289,7 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
     >
       <p>
         <strong>{{ revoking.name }}</strong> (<code>{{ revoking.prefix }}…</code>) stops
-        working at once. Whatever uses it can't upload or download until it gets a new key.
+        working at once. Whatever uses it can't upload, download or edit until it gets a new key.
       </p>
     </ConfirmDialog>
   </AppCard>
@@ -342,12 +358,26 @@ const statusVariant = { active: 'success', expired: 'neutral', revoked: 'danger'
   gap: 0.75rem;
 }
 
-/* the two scope boxes, on their own row under name and expiry */
+/* the scope boxes, on their own row under name and expiry */
 .keys__scopes {
   grid-column: 1 / -1;
   grid-row: 2;
   display: flex;
-  gap: 1.5rem;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem 1.5rem;
+}
+
+.keys__scope {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.keys__hint {
+  font-size: 12px;
+  color: var(--docs-text-muted);
+  padding-left: 1.6rem;
 }
 
 @media (max-width: 640px) {
