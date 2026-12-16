@@ -1,18 +1,23 @@
-# Keys: upload and download flight logs without signing in
+# Keys: upload, download and describe flights without signing in
 
 A key lets a card reader, a companion computer, a script or an AI agent work
 with flight logs on [flights.arrowair.com](https://flights.arrowair.com) as
-you, without your password. You choose what each key may do:
+you, without your password. You choose what each key may do, in any mix:
 
 - **Upload logs**: add `.bin` logs to the aircraft you can write. Each log goes
   to the aircraft its flight controller is linked to.
 - **Download logs**: list logs and pull them down, for review or tuning.
+- **Edit flight details**: set the title, notes, tags and pilot of flights you
+  can edit, so an agent that uploads your logs can also write what you'd
+  write on the flight page.
 
 A key never does more than you can do signed in. Everyone gets the
 **GPS-stripped** copy of every parsed log. The **raw** log, GPS and all, only
 where you could open it in the app: your own flights (made, piloted, or the
 log uploaded by you), flights that aren't GPS-private, or any flight if you're
-an admin. A key can't sign in, change your account, edit or delete anything.
+an admin. A key can't sign in, change your account or delete anything. With
+Edit flight details it changes a flight's title, notes, tags and pilot, and
+nothing else: not GPS-private, the aircraft, times, site, incident or logs.
 
 Scripts and AI agents: [agents.md](agents.md) has the API and the JSON.
 
@@ -23,6 +28,7 @@ Scripts and AI agents: [agents.md](agents.md) has the API and the JSON.
 - [Companion computer (Linux)](#companion-computer-linux)
 - [Windows](#windows)
 - [Pull logs for review](#pull-logs-for-review)
+- [Set a flight's details](#set-a-flights-details)
 - [Revoke a key](#revoke-a-key)
 - [When something goes wrong](#when-something-goes-wrong)
 
@@ -31,8 +37,10 @@ Scripts and AI agents: [agents.md](agents.md) has the API and the JSON.
 1. Sign in, open your [profile page](https://flights.arrowair.com/profile) and
    find **Keys**.
 2. Give it a name that says where it lives ("Barn MacBook card reader",
-   "Zeynep's tuning agent"), pick when it expires, and tick **Upload logs**,
-   **Download logs** or both.
+   "Zeynep's tuning agent"), pick when it expires, and tick what it may do:
+   **Upload logs**, **Download logs**, **Edit flight details**, or a mix. An
+   agent that logs your flights for you wants Upload logs and Edit flight
+   details.
 3. **Create key**, then **Copy**. The key is shown once: if you lose it, revoke
    it and make another.
 
@@ -89,6 +97,18 @@ unmatched      /Volumes/NO NAME/APM/LOGS/00000001.BIN  flight controller Pixhawk
 A log from a flight controller that isn't linked to an aircraft is left
 **unmatched**: link it on the aircraft's page and run it again, or add
 `--aircraft SERIAL` to put such logs on one aircraft.
+
+To give the flights it makes a title, notes, tags or a pilot, add the same
+flags `edit` takes (see [Set a flight's details](#set-a-flights-details)):
+
+```sh
+python3 -I ~/arrow-flights/arrow_flights.py upload --title "Endurance run 3" \
+  --tag auto --tag endurance --pilot me ~/Downloads/logs/00000120.BIN
+```
+
+`--title` works with any upload key; the others need Edit flight details too,
+and without it the tool stops before uploading anything. A log that was on the
+app already keeps its flight as it is: its line says to use `edit`.
 
 ## Mac: upload every card that goes in
 
@@ -188,6 +208,38 @@ app's checksum), but only where you may have them raw. The others are listed
 as **no raw access**, never swapped for the GPS-stripped copy. `--out DIR`
 puts them elsewhere; `--json` prints JSON lines for scripts.
 
+## Set a flight's details
+
+With a key that has **Edit flight details**: the title, notes, tags and
+pilot of a flight you can edit (one on an aircraft you operate, or any if
+you're an admin), the same ones the flight page's **Edit flight** sets. The
+flight's id is the end of its address in the app
+(`https://flights.arrowair.com/flights/<id>`; the whole address works too):
+
+```sh
+F=0cddf652-…   # the flight's id
+python3 -I ~/arrow-flights/arrow_flights.py edit --flight $F --title "Endurance run 3"
+python3 -I ~/arrow-flights/arrow_flights.py edit --flight $F --notes-file notes.md --tag auto,endurance --pilot me
+python3 -I ~/arrow-flights/arrow_flights.py edit --flight $F --append-notes "Landed hard, props fine." --add-tag crash
+python3 -I ~/arrow-flights/arrow_flights.py edit --flight $F                    # just show its details
+```
+
+| Flag | Does |
+| --- | --- |
+| `--title TEXT` | the title, 200 characters at most (`''` clears it) |
+| `--notes TEXT`, `--notes-file FILE` | the notes, replacing what's there (`-` as the file reads them from stdin) |
+| `--append-notes TEXT`, `--append-notes-file FILE` | adds to the notes after a blank line |
+| `--tag NAME` | the tags become these (repeat it, or `auto,endurance`); lowercased |
+| `--add-tag NAME`, `--remove-tag NAME`, `--no-tags` | adds or takes off tags; takes them all off |
+| `--pilot me` | you; or a person's name as their profile has it, their profile id, or `none` |
+
+Only what you give changes. Notes are 20,000 characters at most, a flight 10
+tags of up to 40 characters. Through a key, the pilot can be only you, an
+admin, or someone who operates that flight's aircraft: a flight's pilot can
+open its raw log even when it's GPS-private, so a key can't hand that to
+anyone else. Anyone else: set them on the flight page, signed in, which also
+sets tags and pilot now. Every change a key makes is recorded for admins.
+
 ## Revoke a key
 
 On your profile page, **Revoke** next to the key. It stops at once. A
@@ -202,8 +254,13 @@ something did, 2 a key or setup problem.
 
 - **key not accepted: it may be mistyped, revoked or expired.** Make a new key
   and save it again.
-- **key not accepted: This key can't download logs** (or upload). The key
-  doesn't have that box ticked: make one that does.
+- **key not accepted: This key can't download logs** (or upload, or edit
+  flight details). The key doesn't have that box ticked: make one that does.
+- **can't be made this flight's pilot with a key.** A key names only you, an
+  admin, or an operator of the flight's aircraft. Set anyone else on the
+  flight page.
+- **that flight isn't one you can edit.** It's on an aircraft you don't
+  operate (or the id is wrong).
 - **is open to other users.** Run the `chmod 600` it prints.
 - **unmatched.** The log's flight controller isn't linked to an aircraft you
   can upload to. Link it on the aircraft's page (the ID is in the line), then

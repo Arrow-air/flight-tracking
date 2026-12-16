@@ -10,8 +10,8 @@
 \set operator '33333333-3333-3333-3333-333333333333'
 
 -- ---------------------------------------------------------------------------
-\echo '--- 0. structure: 24 tables (22 + v2.6 upload_keys + v2.9 key_download_grants), seed rows'
-select case when count(*) = 24 then '[PASS] 24 public tables' else '[FAIL] table count = ' || count(*) end
+\echo '--- 0. structure: 25 tables (22 + v2.6 upload_keys + v2.9 key_download_grants + v3.0 key_flight_edits), seed rows'
+select case when count(*) = 25 then '[PASS] 25 public tables' else '[FAIL] table count = ' || count(*) end
   from pg_tables where schemaname = 'public';
 select case when count(*) = 4 then '[PASS] 4 aircraft_types' else '[FAIL] aircraft_types = ' || count(*) end
   from public.aircraft_types;
@@ -224,6 +224,17 @@ begin;
   select public.key_whoami('aft_' || repeat('A', 43));
 rollback;
 select '[PASS] unknown key refused (error above expected)';
+
+-- ---------------------------------------------------------------------------
+\echo '--- v3.0: keys that edit flight details (key_update_flight; key_flight_edits for admins)'
+select case when to_regclass('public.key_flight_edits') is not null
+             and (select relrowsecurity from pg_class where oid = 'public.key_flight_edits'::regclass)
+             and not has_table_privilege('anon', 'public.key_flight_edits', 'select')
+             and not has_table_privilege('authenticated', 'public.key_flight_edits', 'insert')
+             and has_function_privilege('anon', 'public.key_update_flight(text,uuid,jsonb)', 'execute')
+             and not has_function_privilege('anon', 'app.key_tag_names(jsonb,text)', 'execute')
+  then '[PASS] key_update_flight for keys; key_flight_edits under RLS, no client writes'
+  else '[FAIL] edit key schema wrong' end;
 
 -- ---------------------------------------------------------------------------
 \echo '--- cleanup smoke fixtures'

@@ -18,7 +18,13 @@ What it proves:
     the link is refused on another path, once expired, by GoTrue and
     PostgREST, and for an upload (scope download); every link is in
     key_download_grants for its owner; an upload key can't pull and a
-    download key can't upload; the download key isn't a bearer either.
+    download key can't upload; the download key isn't a bearer either;
+  * v3.0: an edit key sets the title, notes, tags and pilot of the uploaded
+    flight (what the flight page and key_list_logs then show), appends
+    notes, names only allowed pilots, refuses unknown details and flights
+    its owner can't edit, can't upload or download; the upload key can't
+    edit; every change is one key_flight_edits row that the admin reads and
+    the owner and anon can't; a revoked edit key stops at once.
 
 Usage, from the main checkout with the dev stack up:
   python3 tests/keys/e2e.py [--small FILE] [--big FILE] [--expect-parsed]
@@ -43,6 +49,7 @@ import uuid
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DB = "supabase_db_flight-tracking"
 OPERATOR = ("operator@example.com", "password123")
+ADMIN = ("thomas@arrowair.com", "password123")  # the local seed's
 CHUNK = 6 * 1024 * 1024
 FC3 = "EEEE0003 EEEE0003 EEEE0003"
 
@@ -159,6 +166,11 @@ def cleanup(api):
        where key_id in (select id from public.upload_keys where name like 'e2e %')
           or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
                             where a.serial like 'E2E-KEY-%');
+      delete from public.key_flight_edits
+       where key_id in (select id from public.upload_keys where name like 'e2e %')
+          or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
+                            where a.serial like 'E2E-KEY-%');
+      delete from public.tags where name like 'e2e-%';
       delete from public.flights where aircraft_id in (select id from public.aircraft where serial like 'E2E-KEY-%');
       delete from public.aircraft_operators where aircraft_id in (select id from public.aircraft where serial like 'E2E-KEY-%');
       delete from public.aircraft where serial like 'E2E-KEY-%';
@@ -379,6 +391,7 @@ def run(api, ac, small, big, sizes, sums, args):
         print("(parse not checked: pass --expect-parsed with the dev parser running)")
 
     run_downloads(api, ac, small, sizes, sums, b1, b2, key, user_token, args)
+    run_edits(api, ac, b1, key, user_token, user_id)
 
     # --- revoke -------------------------------------------------------------
     code, rv = api.rpc("revoke_upload_key", {"p_id": made["id"]}, bearer=user_token)
@@ -533,6 +546,106 @@ def run_downloads(api, ac, small, sizes, sums, b1, b2, up_key, user_token, args)
     code, body = api.rpc("key_list_logs", {"p_key": dkey, "p_filter": {}})
     check("a revoked download key stops at once (403, 28000)", code == 403 and body.get("code") == "28000",
           f"{code} {body}")
+
+
+def sign_in(api, who):
+    code, _, raw = api.call("POST", "/auth/v1/token?grant_type=password", body={"email": who[0], "password": who[1]})
+    return json.loads(raw).get("access_token") if code == 200 else None
+
+
+def run_edits(api, ac, b1, up_key, user_token, user_id):
+    """v3.0: an edit key sets a flight's title, notes, tags and pilot."""
+    flight = b1["flight_id"]
+    code, made = api.rpc("create_upload_key", {"p_name": "e2e editor", "p_scopes": ["edit"]}, bearer=user_token)
+    ekey = made.get("key", "") if isinstance(made, dict) else ""
+    check("create_upload_key with p_scopes [edit]: an edit-only key", code == 200 and ekey.startswith("aft_")
+          and made.get("scopes") == ["edit"], f"{code} {made}")
+    code, me = api.rpc("key_whoami", {"p_key": ekey})
+    check("key_whoami says its scope is edit", code == 200 and me["key"]["scopes"] == ["edit"], f"{code} {me}")
+
+    code, body = api.rpc("key_update_flight", {"p_key": up_key, "p_flight_id": flight, "p_details": {"title": "x"}})
+    check("the upload key can't edit (403, 28000; the hint names Edit flight details)", code == 403
+          and body.get("code") == "28000" and "can't edit flight details" in (body.get("hint") or ""), f"{code} {body}")
+    code, body = api.rpc("key_begin_upload", {
+        "p_key": ekey, "p_aircraft_id": ac["E2E-KEY-1"], "p_file_name": "never.BIN", "p_checksum": "0" * 64,
+        "p_size_bytes": 10})
+    code2, body2 = api.rpc("key_list_logs", {"p_key": ekey, "p_filter": {}})
+    check("the edit key can't upload or list logs (403, 28000)", code == 403 and code2 == 403
+          and "can't upload" in (body.get("hint") or "") and "can't download" in (body2.get("hint") or ""),
+          f"{code} {body} {code2} {body2}")
+
+    details = {"title": "  E2E hover test  ", "notes": "Calm, 5 kt.", "tags": ["E2E-Auto", "e2e-endurance", "e2e-auto"],
+               "pilot": "me"}
+    code, got = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight, "p_details": details})
+    check("key_update_flight: title, notes, tags (lowercased, once) and pilot me, in one call", code == 200
+          and got.get("changed") == ["title", "notes", "tags", "pilot"] and got.get("title") == "E2E hover test"
+          and got.get("notes") == "Calm, 5 kt." and got.get("tags") == ["e2e-auto", "e2e-endurance"]
+          and got.get("pilot") == {"id": user_id, "name": "Operator Test"} and got.get("flight_id") == flight
+          and got.get("aircraft", {}).get("serial") == "E2E-KEY-1", f"{code} {got}")
+    code, again = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight, "p_details": details})
+    check("the same call again changes nothing (changed [], same updated_at)", code == 200
+          and again.get("changed") == [] and again.get("updated_at") == got.get("updated_at"), f"{code} {again}")
+    code, got = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight,
+                                              "p_details": {"append_notes": "Landed on the pad.", "remove_tags": ["E2E-ENDURANCE"]}})
+    check("append_notes after a blank line; remove_tags in any case", code == 200
+          and got.get("notes") == "Calm, 5 kt.\n\nLanded on the pad." and got.get("tags") == ["e2e-auto"], f"{code} {got}")
+
+    code, _, raw = api.call("GET", f"/rest/v1/flights?id=eq.{flight}&select=title,notes,pilot_id,gps_private,"
+                                   "flight_tags(tags(name))", {"Authorization": f"Bearer {user_token}"})
+    row = (json.loads(raw) or [{}])[0] if code == 200 else {}
+    check("the flight page reads it: title, notes, pilot, tags; GPS-private flag as it was", code == 200
+          and row.get("title") == "E2E hover test" and row.get("pilot_id") == user_id
+          and [t["tags"]["name"] for t in row.get("flight_tags", [])] == ["e2e-auto"] and row.get("gps_private") is True,
+          f"{code} {raw[:300]}")
+
+    code, made2 = api.rpc("create_upload_key", {"p_name": "e2e tag reader", "p_scopes": ["download"]}, bearer=user_token)
+    code, listed = api.rpc("key_list_logs", {"p_key": made2.get("key"), "p_filter": {"flights": [flight], "status": "any"}})
+    entry = (listed.get("logs") or [{}])[0] if code == 200 else {}
+    check("key_list_logs gives the log's flight tags and the new title", code == 200
+          and entry.get("tags") == ["e2e-auto"] and entry.get("title") == "E2E hover test"
+          and entry.get("pilot") == "Operator Test", f"{code} {str(listed)[:300]}")
+
+    code, body = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight, "p_details": {"pilot": "Julius"}})
+    check("a pilot outside the aircraft's operators refused (400 P0001), no email in the answer", code == 400
+          and body.get("code") == "P0001" and "Julius" in body.get("message", "") and "@" not in json.dumps(body),
+          f"{code} {body}")
+    code, body = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight,
+                                               "p_details": {"title": "x", "gps_private": False}})
+    check("an unknown detail (gps_private) refused (400 22023) by name, nothing changed", code == 400
+          and body.get("code") == "22023" and "gps_private" in body.get("message", ""), f"{code} {body}")
+    other = psql(f"""
+      insert into public.flights (aircraft_id, title, created_by, gps_private)
+      values ('{ac["E2E-KEY-2"]}', 'not yours', '11111111-1111-1111-1111-111111111111', true) returning id;""")
+    code, body = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": other.splitlines()[0],
+                                               "p_details": {"title": "mine now"}})
+    check("a flight on an aircraft the owner doesn't operate: 400 P0001, 'that flight isn't one you can edit'",
+          code == 400 and body.get("code") == "P0001" and body.get("message") == "that flight isn't one you can edit",
+          f"{code} {body}")
+    state = psql(f"select title from public.flights where id = '{flight}'")
+    check("after the refusals the flight is as the edit key left it", state == "E2E hover test", state)
+
+    code, _, raw = api.call("GET", f"/rest/v1/key_flight_edits?select=fields,user_id&key_id=eq.{made['id']}&order=id",
+                            {"Authorization": f"Bearer {user_token}"})
+    check("the owner (not an admin) reads none of the trail", code == 200 and json.loads(raw) == [], f"{code} {raw[:200]}")
+    admin_token = sign_in(api, ADMIN)
+    code, _, raw = api.call("GET", f"/rest/v1/key_flight_edits?select=fields,user_id,flight_id&key_id=eq.{made['id']}"
+                                   "&order=id", {"Authorization": f"Bearer {admin_token}"})
+    rows = json.loads(raw) if code == 200 else []
+    check("the admin reads the trail: two calls that changed something, by the owner, on that flight",
+          code == 200 and [r["fields"] for r in rows] == [["title", "notes", "tags", "pilot"], ["notes", "tags"]]
+          and all(r["user_id"] == user_id and r["flight_id"] == flight for r in rows), f"{code} {raw[:300]}")
+    code, _, raw = api.call("GET", "/rest/v1/key_flight_edits?select=id", {"Authorization": f"Bearer {api.anon}"})
+    check("anon can't read the trail", code in (401, 403), f"{code} {raw[:200]}")
+    code, _, raw = api.call("POST", "/rest/v1/key_flight_edits", {"Authorization": f"Bearer {admin_token}"},
+                            body={"key_id": made["id"], "user_id": user_id, "flight_id": flight, "fields": ["title"]})
+    check("not even the admin writes the trail", code in (401, 403), f"{code} {raw[:200]}")
+
+    code, _, raw = api.call("GET", "/rest/v1/flights?select=id&limit=1", {"Authorization": f"Bearer {ekey}"})
+    check("PostgREST with the edit key as bearer refused", code in (401, 403), f"{code} {raw[:200]}")
+    api.rpc("revoke_upload_key", {"p_id": made2["id"]}, bearer=user_token)
+    code, rv = api.rpc("revoke_upload_key", {"p_id": made["id"]}, bearer=user_token)
+    code, body = api.rpc("key_update_flight", {"p_key": ekey, "p_flight_id": flight, "p_details": {"title": "revoked"}})
+    check("a revoked edit key stops at once (403, 28000)", code == 403 and body.get("code") == "28000", f"{code} {body}")
 
 
 if __name__ == "__main__":

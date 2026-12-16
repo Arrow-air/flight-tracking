@@ -25,7 +25,12 @@ What it proves:
     storage has) with its parameters, and raw (the card's bytes, sha256
     checked) except a GPS-private log of someone else's, which is reported,
     not swapped; manifest.jsonl lists them; a second run fetches nothing and
-    gets no link; --dry-run gets no link either.
+    gets no link; --dry-run gets no link either;
+  * v3.0: an upload key without Edit flight details is refused --tag before
+    anything is uploaded; with it, upload --title/--append-notes/--tag/--pilot
+    gives the new flight its details, a second run leaves them and says to
+    use edit, edit changes them (notes from stdin) and refuses a pilot a key
+    can't name; list shows the tags; each change is in key_flight_edits.
 
 Usage, from the main checkout with the dev stack up:
   python3 tests/uploader/e2e.py [--no-parse] [--python PATH] [--cli FILE]
@@ -117,6 +122,10 @@ def cleanup(api, held):
                  {"apikey": api.service, "Authorization": f"Bearer {api.service}"}, body={"prefixes": names})
     psql("""
       delete from public.key_download_grants
+       where key_id in (select id from public.upload_keys where name like 'e2e cli %')
+          or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
+                            where a.serial like 'E2E-UPL-%');
+      delete from public.key_flight_edits
        where key_id in (select id from public.upload_keys where name like 'e2e cli %')
           or flight_id in (select f.id from public.flights f join public.aircraft a on a.id = f.aircraft_id
                             where a.serial like 'E2E-UPL-%');
@@ -362,6 +371,9 @@ def run(api, st, tmp, args):
     else:
         dkey = pull(api, st, tmp, args, card, env)
 
+    # --- flight details with an edit key (v3.0) -------------------------------------
+    edits(st, tmp, args, env, key_file)
+
     # --- revoked -----------------------------------------------------------------
     psql(f"update public.upload_keys set revoked_at = now() where id = '{key_id}';")
     p = cli("--cards")
@@ -481,6 +493,100 @@ def pull(api, st, tmp, args, card, env):
         lines = f.read().splitlines()
     check("the manifest still has a line per log and variant (11)", len(lines) == 11, len(lines))
     return dkey
+
+
+def edits(st, tmp, args, env, upload_key_file):
+    """v3.0: upload's detail flags and edit, on a log of its own (an aircraft
+    E2E-UPL-4 with a flight controller of its own), after the parser's checks."""
+    fc4 = "E2E00004 E2E00004 E2E00004"
+    psql(f"""
+      insert into public.aircraft (serial, name, type_id, status, fc_uid, created_by)
+      values ('E2E-UPL-4', 'Uploader e2e 4', (select id from public.aircraft_types where name = 'Quiver'),
+              'active', '{fc4}', '{ADMIN}');
+      insert into public.aircraft_operators (aircraft_id, user_id, granted_by)
+      select id, '{OPERATOR}', '{ADMIN}' from public.aircraft where serial = 'E2E-UPL-4';""")
+    ekey, ekey_id = make_key("e2e cli editor", "{upload,edit}")
+    key_file = os.path.join(tmp, "edit-key")
+    with open(key_file, "w") as f:
+        f.write(ekey + "\n")
+    os.chmod(key_file, 0o600)
+    log = copy_log("00000009.BIN", os.path.join(tmp, "edit-logs", "00000120.BIN"), swap=fc4)
+    state = os.path.join(tmp, "edit-state.json")
+
+    def tool(*argv, kf=key_file, stdin=None):
+        cmd = [args.python, "-I", "-B", TOOL, argv[0], "--key-file", kf]
+        if argv[0] == "upload":
+            cmd += ["--state", state]
+        p = subprocess.run(cmd + list(argv[1:]), capture_output=True, text=True, env=env, input=stdin, timeout=600)
+        outputs.append(p.stdout + p.stderr)
+        return p
+
+    def flight():
+        r = psql("""
+          select f.id, coalesce(f.title, ''), coalesce(f.pilot_id::text, ''),
+                 coalesce((select string_agg(t.name, ',' order by t.name) from public.flight_tags ft
+                            join public.tags t on t.id = ft.tag_id where ft.flight_id = f.id), ''),
+                 replace(coalesce(f.notes, ''), chr(10), '/')
+            from public.flights f join public.aircraft a on a.id = f.aircraft_id
+           where a.serial = 'E2E-UPL-4'""").splitlines()
+        return [x.split("|") for x in r if x]
+
+    p = tool("upload", log, "--tag", "auto", kf=upload_key_file)
+    check("upload --tag with an upload-only key: exit 2 naming Edit flight details, nothing uploaded",
+          p.returncode == 2 and "can't edit flight details" in p.stderr and "Nothing was uploaded" in p.stderr
+          and flight() == [], p.stdout + p.stderr)
+
+    p = tool("whoami")
+    check("whoami with the edit key: scopes upload, edit and what it edits", p.returncode == 0
+          and "scopes    upload, edit" in p.stdout and "edits     title, notes, tags and pilot" in p.stdout,
+          p.stdout + p.stderr)
+
+    p = tool("upload", log, "--title", "E2E endurance run", "--append-notes", "Auto mission, 14 min.",
+             "--tag", "auto,E2E-Endurance", "--pilot", "me", "--json")
+    objs = [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+    first = objs[0] if objs else {}
+    f = flight()
+    check("upload with details: the log uploaded, then notes, tags and pilot set (the title came with begin)",
+          p.returncode == 0 and first.get("outcome") == "uploaded"
+          and (first.get("details") or {}).get("changed") == ["notes", "tags", "pilot"]
+          and first.get("flight_id") == (f[0][0] if f else None)
+          and [x[1:] for x in f] == [["E2E endurance run", OPERATOR, "auto,e2e-endurance", "Auto mission, 14 min."]],
+          p.stdout + p.stderr + str(f))
+    flight_id = f[0][0] if f else ""
+
+    p = tool("upload", log, "--tag", "other")
+    check("the same log again: already there, details left as they are, the line says edit --flight <id>",
+          p.returncode == 0 and p.stdout.startswith("already there")
+          and f"arrow_flights.py edit --flight {flight_id}" in p.stdout and flight()[0][3] == "auto,e2e-endurance",
+          p.stdout + p.stderr)
+
+    p = tool("edit", "--flight", flight_id, "--append-notes-file", "-", "--add-tag", "crash", "--remove-tag", "AUTO",
+             "--json", stdin="Landed hard, props fine.\n")
+    got = json.loads(p.stdout) if p.returncode == 0 else {}
+    check("edit: notes appended from stdin, a tag added and one taken off", got.get("outcome") == "edited"
+          and got.get("changed") == ["notes", "tags"] and flight()[0][3:] == [
+              "crash,e2e-endurance", "Auto mission, 14 min.//Landed hard, props fine."], p.stdout + p.stderr)
+
+    p = tool("edit", "--flight", flight_id, "--pilot", "Julius")
+    check("edit --pilot Julius (not an operator of E2E-UPL-4): exit 1, the app's words, pilot unchanged",
+          p.returncode == 1 and "can't be made this flight's pilot with a key" in p.stderr
+          and flight()[0][2] == OPERATOR, p.stdout + p.stderr)
+
+    dkey, _ = make_key("e2e cli tag reader", "{download}")
+    dfile = os.path.join(tmp, "tag-reader-key")
+    with open(dfile, "w") as f2:
+        f2.write(dkey + "\n")
+    os.chmod(dfile, 0o600)
+    p = tool("list", "--flight", flight_id, "--status", "any", "--json", kf=dfile)
+    listed = [json.loads(x) for x in p.stdout.splitlines() if x.strip()]
+    check("list --json with a download key: the log's flight tags", p.returncode == 0 and listed
+          and listed[0].get("tags") == ["crash", "e2e-endurance"], p.stdout + p.stderr)
+
+    trail = psql(f"select string_agg(array_to_string(fields, '+'), ' ' order by id) from public.key_flight_edits "
+                 f"where key_id = '{ekey_id}'")
+    check("key_flight_edits: the upload's details and the edit, one row each", trail == "notes+tags+pilot notes+tags",
+          trail)
+    psql("delete from public.tags where name in ('e2e-endurance');")
 
 
 

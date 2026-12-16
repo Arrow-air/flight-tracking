@@ -22,8 +22,8 @@ import {
   type Flight,
   type Profile,
   type Site,
-  type Tag,
 } from '../lib/db';
+import { linkTag, parseTagNames } from '../lib/tags';
 import { supabase } from '../lib/supabase';
 import { toDatetimeLocal, fromDatetimeLocal } from '../lib/format';
 import { extractLogInfo, sha256Hex } from '../lib/binlog';
@@ -250,28 +250,9 @@ async function submit() {
       gps_private: form.value.gps_private,
     }, 'create flight');
 
-    // tags: comma-separated → upsert tag names, link
-    const tagNames = form.value.tags
-      .split(',')
-      .map((t) => t.trim().toLowerCase())
-      .filter(Boolean);
-    for (const name of tagNames) {
-      const { data: existing } = await supabase
-        .from('tags')
-        .select('id')
-        .eq('name', name)
-        .maybeSingle();
-      let tagId = (existing as Tag | null)?.id;
-      if (!tagId) {
-        const created = await insertRow<Tag>('tags', { name }, `create tag "${name}"`);
-        tagId = created.id;
-      }
-      const { error: linkErr } = await supabase
-        .from('flight_tags')
-        .insert({ flight_id: flight.id, tag_id: tagId });
-      if (linkErr && linkErr.code !== '23505') {
-        throw new Error(`tag "${name}": ${linkErr.message}`);
-      }
+    // tags: comma-separated → upsert tag names, link (src/lib/tags.ts)
+    for (const name of parseTagNames(form.value.tags)) {
+      await linkTag(flight.id, name);
     }
 
     if (logFile.value) {

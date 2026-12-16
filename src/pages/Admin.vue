@@ -150,8 +150,8 @@ const keyColumns: TableColumn[] = [
   { key: 'owner', label: 'Owner' },
   { key: 'name', label: 'Key name' },
   { key: 'prefix', label: 'Key', width: '130px', mono: true },
-  { key: 'scopes', label: 'Can', width: '150px' },
-  { key: 'lastUsed', label: 'Last used', width: '170px' },
+  { key: 'scopes', label: 'Can', width: '190px' },
+  { key: 'lastUsed', label: 'Last used', width: '150px' },
   { key: 'status', label: 'Status', width: '110px' },
   { key: 'actions', label: '', width: '90px', align: 'right' },
 ];
