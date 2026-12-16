@@ -2095,6 +2095,12 @@ def parse_args(argv, prog="arrow_flights.py"):
 # ---------------------------------------------------------------------------
 # Flight details (edit, and upload's detail flags)
 # ---------------------------------------------------------------------------
+def one_newline(text):
+    """Windows line ends (a notes file saved there, text piped in) as the
+    app's forms save them: \\n."""
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def read_notes(path, flag):
     """A notes file's text, or stdin's for '-': UTF-8 (a BOM dropped), else
     the console's own encoding (Windows PowerShell 5 pipes in its code page)."""
@@ -2146,13 +2152,14 @@ def flight_details(args):
     notes = args.notes if args.notes is not None else (
         read_notes(args.notes_file, "--notes-file") if args.notes_file is not None else None)
     if notes is not None:
-        notes = notes.strip()
+        notes = one_newline(notes).strip()
         if len(notes) > NOTES_MAX:
             raise ConfigError(f"notes are {NOTES_MAX:,} characters at most, not {len(notes):,}")
         d["notes"] = notes or None
     more = args.append_notes if args.append_notes is not None else (
         read_notes(args.append_notes_file, "--append-notes-file") if args.append_notes_file is not None else None)
     if more is not None:
+        more = one_newline(more)
         if len(more.strip()) > NOTES_MAX:
             raise ConfigError(f"notes are {NOTES_MAX:,} characters at most, not {len(more.strip()):,}")
         d["append_notes"] = more

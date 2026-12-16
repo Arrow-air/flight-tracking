@@ -131,6 +131,19 @@ class TestEdit(EditCase):
         self.assertEqual(self.lines(p)[0], f"unchanged  {FLIGHT}  Q-0001  its details")
         self.assertIn("  tags    auto", p.stdout)
 
+    def test_windows_line_ends_reach_the_app_as_newlines(self):
+        self.api.add_flight(FLIGHT, title="t")
+        notes = os.path.join(self.tmp, "notes-crlf.txt")
+        with open(notes, "wb") as f:
+            f.write("Gusty.\r\nLanded long.\r\n".encode("utf-8"))
+        p = self.cli("edit", "--flight", FLIGHT, "--notes-file", notes)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # text-mode stdin: \r\n on Windows, \n elsewhere
+        p = self.cli("edit", "--flight", FLIGHT, "--append-notes-file", "-", stdin="One more.\nTwo.\n")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([e["p_details"] for e in self.edits()],
+                         [{"notes": "Gusty.\nLanded long."}, {"append_notes": "One more.\nTwo.\n"}])
+
     def test_no_tags_none_pilot_and_remove(self):
         self.api.add_flight(FLIGHT, title="t", tags=["auto", "crash"], pilot=dict(self.api.OWNER))
         p = self.cli("edit", "--flight", FLIGHT, "--remove-tag", "CRASH", "--pilot", "none")
